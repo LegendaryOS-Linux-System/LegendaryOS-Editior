@@ -1,0 +1,236 @@
+mod utf
+use "std -> strings" from "str"
+
+pub struct Edit is
+    pub r1: int
+    pub c1: int
+    pub removed: string
+    pub inserted: string
+    pub bcr: int
+    pub bcc: int
+    pub bar: int
+    pub bac: int
+    pub acr: int
+    pub acc: int
+    pub group: int
+end
+
+pub struct Doc is
+    pub path: string
+    pub name: string
+    pub lines: [string]
+    pub row: int
+    pub col: int
+    pub arow: int
+    pub acol: int
+    pub want: int
+    pub dirty: bool
+    pub readonly: bool
+    pub lang: string
+    pub comment: string
+    pub tab_w: int
+    pub soft_tabs: bool
+    pub autoclose: bool
+    pub undo: [Edit]
+    pub redo: [Edit]
+    pub group: int
+    pub last_kind: string
+    pub version: int
+    pub saved_version: int
+    pub hl_valid: int
+    pub hl_states: [int]
+    pub scroll_y: float
+    pub preview: bool
+    pub eol: string
+end
+
+pub fn new_doc(name: string) -> Doc is
+    return Doc {
+        path: "", name: name, lines: [""], row: 0, col: 0, arow: 0, acol: 0, want: 0,
+        dirty: false, readonly: false, lang: "text", comment: "", tab_w: 4, soft_tabs: true,
+        autoclose: true, undo: [], redo: [], group: 0, last_kind: "", version: 0, saved_version: 0,
+        hl_valid: 0, hl_states: [0], scroll_y: 0.0, preview: false, eol: "LF"
+    }
+end
+
+pub fn doc_from_text(name: string, text: string) -> Doc is
+    let d = new_doc(name)
+    if text.contains("\r\n") is d.eol = "CRLF" end
+    d.lines = utf::split_lines(text)
+    if d.lines.len() == 0 is d.lines = [""] end
+    return d
+end
+
+pub fn end_pos_row(r1: int, text: string) -> int is
+    let parts = utf::split_lines(text)
+    return r1 + parts.len() - 1
+end
+
+pub fn end_pos_col(c1: int, text: string) -> int is
+    let parts = utf::split_lines(text)
+    if parts.len() == 1 is return c1 + parts[0].len() end
+    return parts[parts.len() - 1].len()
+end
+
+impl Doc is
+    fn text(self) -> string is
+        return str::join(self.lines, "\n")
+    end
+
+    fn line_count(self) -> int is
+        return self.lines.len()
+    end
+
+    fn has_sel(self) -> bool is
+        return self.row != self.arow || self.col != self.acol
+    end
+
+    fn is_dirty(self) -> bool is
+        return self.version != self.saved_version
+    end
+
+    ;; zaznaczenie znormalizowane: [r1, c1, r2, c2]
+    fn sel_range(self) -> [int] is
+        if self.arow < self.row || (self.arow == self.row && self.acol <= self.col) is
+            return [self.arow, self.acol, self.row, self.col]
+        end
+        return [self.row, self.col, self.arow, self.acol]
+    end
+
+    fn text_range(self, r1: int, c1: int, r2: int, c2: int) -> string is
+        if r1 == r2 is
+            return self.lines[r1][c1..c2]
+        end
+        let mut parts: [string] = []
+        parts.push(self.lines[r1][c1..self.lines[r1].len()])
+        let mut r: int = r1 + 1
+        while r < r2 is
+            parts.push(self.lines[r])
+            r += 1
+        end
+        parts.push(self.lines[r2][0..c2])
+        return str::join(parts, "\n")
+    end
+
+    fn selected_text(self) -> string is
+        if !self.has_sel() is return "" end
+        let s = self.sel_range()
+        return self.text_range(s[0], s[1], s[2], s[3])
+    end
+
+    fn clear_sel(self) is
+        self.arow = self.row
+        self.acol = self.col
+    end
+
+    fn break_group(self) is
+        self.last_kind = ""
+    end
+
+    ;; Surowa zamiana zakresu — bez rejestrowania historii
+    fn raw_replace(self, r1: int, c1: int, r2: int, c2: int, text: string) is
+        let ins = utf::split_lines(text)
+        let head = self.lines[r1][0..c1]
+        let tail = self.lines[r2][c2..self.lines[r2].len()]
+        if r1 == r2 && ins.len() == 1 is
+            self.lines[r1] = head + ins[0] + tail
+        else
+            let mut out: [string] = []
+            let mut r: int = 0
+            while r < r1 is
+                out.push(self.lines[r])
+                r += 1
+            end
+            if ins.len() == 1 is
+                out.push(head + ins[0] + tail)
+            else
+                out.push(head + ins[0])
+                let mut k: int = 1
+                while k < ins.len() - 1 is
+                    out.push(ins[k])
+                    k += 1
+                end
+                out.push(ins[ins.len() - 1] + tail)
+            end
+            r = r2 + 1
+            while r < self.lines.len() is
+                out.push(self.lines[r])
+                r += 1
+            end
+            self.lines = out
+        end
+        if self.hl_valid > r1 is self.hl_valid = r1 end
+        self.version += 1
+    end
+
+    ;; Edycja z zapisem do historii; kursor ląduje za wstawionym tekstem
+    fn edit(self, r1: int, c1: int, r2: int, c2: int, text: string, kind: string) is
+        if self.readonly is return end
+        let removed = self.text_range(r1, c1, r2, c2)
+        if removed == "" && text == "" is return end
+        let mut gid: int = self.group
+        if kind == "" || kind != self.last_kind is
+            self.group += 1
+            gid = self.group
+        end
+        self.last_kind = kind
+        let er = end_pos_row(r1, text)
+        let ec = end_pos_col(c1, text)
+        let e = Edit {
+            r1: r1, c1: c1, removed: removed, inserted: text,
+            bcr: self.row, bcc: self.col, bar: self.arow, bac: self.acol,
+            acr: er, acc: ec, group: gid
+        }
+        self.raw_replace(r1, c1, r2, c2, text)
+        self.undo.push(e)
+        self.redo = []
+        self.row = er
+        self.col = ec
+        self.arow = er
+        self.acol = ec
+        self.want = utf::visual_col(self.lines[er], ec, self.tab_w)
+        self.dirty = true
+    end
+
+    fn undo_step(self) -> bool is
+        if self.undo.len() == 0 is return false end
+        let gid = self.undo[self.undo.len() - 1].group
+        let mut last: Edit = self.undo[self.undo.len() - 1]
+        while self.undo.len() > 0 && self.undo[self.undo.len() - 1].group == gid is
+            let e = self.undo.pop()
+            let er = end_pos_row(e.r1, e.inserted)
+            let ec = end_pos_col(e.c1, e.inserted)
+            self.raw_replace(e.r1, e.c1, er, ec, e.removed)
+            self.redo.push(e)
+            last = e
+        end
+        self.row = last.bcr
+        self.col = last.bcc
+        self.arow = last.bar
+        self.acol = last.bac
+        self.want = utf::visual_col(self.lines[self.row], self.col, self.tab_w)
+        self.last_kind = ""
+        return true
+    end
+
+    fn redo_step(self) -> bool is
+        if self.redo.len() == 0 is return false end
+        let gid = self.redo[self.redo.len() - 1].group
+        let mut last: Edit = self.redo[self.redo.len() - 1]
+        while self.redo.len() > 0 && self.redo[self.redo.len() - 1].group == gid is
+            let e = self.redo.pop()
+            let er = end_pos_row(e.r1, e.removed)
+            let ec = end_pos_col(e.c1, e.removed)
+            self.raw_replace(e.r1, e.c1, er, ec, e.inserted)
+            self.undo.push(e)
+            last = e
+        end
+        self.row = last.acr
+        self.col = last.acc
+        self.arow = last.acr
+        self.acol = last.acc
+        self.want = utf::visual_col(self.lines[self.row], self.col, self.tab_w)
+        self.last_kind = ""
+        return true
+    end
+end
