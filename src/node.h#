@@ -1,0 +1,408 @@
+use "hlib -> gui"
+
+pub struct Node is
+    pub kind: string
+    pub s: string
+    pub s2: string
+    pub id: string
+    pub msg: string
+    pub msg2: string
+    pub cls: string
+    pub kids: [Node]
+    pub bg: int
+    pub fg: int
+    pub fsz: f64
+    pub bold: bool
+    pub w: f64
+    pub h: f64
+    pub pl: f64
+    pub pr: f64
+    pub pt: f64
+    pub pb: f64
+    pub gap: f64
+    pub ax: int
+    pub ay: int
+    pub radius: f64
+    pub bw: f64
+    pub bc: int
+    pub nowrap: bool
+    pub clip: bool
+    pub fillw: bool
+    pub fillh: bool
+    pub on: bool
+    pub lh: f64
+    pub mx: f64
+    pub my: f64
+    pub minw: f64
+    pub maxw: f64
+    pub scrim: f64
+    pub cnt: int
+    pub first: int
+end
+
+pub fn mk(kind: string) -> Node is
+    return Node {
+        kind: kind, s: "", s2: "", id: "", msg: "", msg2: "", cls: "", kids: [],
+        bg: -1, fg: -1, fsz: -1.0, bold: false, w: -1.0, h: -1.0,
+        pl: -1.0, pr: -1.0, pt: -1.0, pb: -1.0, gap: -1.0, ax: -1, ay: -1,
+        radius: -1.0, bw: -1.0, bc: -1, nowrap: false, clip: false,
+        fillw: false, fillh: false, on: false, lh: -1.0, mx: -1.0, my: -1.0,
+        minw: -1.0, maxw: -1.0, scrim: 1.0, cnt: 0, first: 0
+    }
+end
+
+;; ── konstruktory ───────────────────────────────────────────
+pub fn txt(s: string) -> Node is
+    let n = mk("text")
+    n.s = s
+    return n
+end
+
+pub fn hrow(kids: [Node]) -> Node is
+    let n = mk("row")
+    n.kids = kids
+    return n
+end
+
+pub fn vcol(kids: [Node]) -> Node is
+    let n = mk("col")
+    n.kids = kids
+    return n
+end
+
+pub fn layers(kids: [Node]) -> Node is
+    let n = mk("stack")
+    n.kids = kids
+    return n
+end
+
+pub fn box(child: Node) -> Node is
+    let n = mk("box")
+    n.kids = [child]
+    return n
+end
+
+pub fn spacer() -> Node is
+    let n = mk("space")
+    n.fillw = true
+    return n
+end
+
+pub fn hsp(w: f64) -> Node is
+    let n = mk("space")
+    n.w = w
+    n.h = 0.0
+    return n
+end
+
+pub fn vsp(h: f64) -> Node is
+    let n = mk("space")
+    n.w = 0.0
+    n.h = h
+    return n
+end
+
+pub fn rect(w: f64, h: f64, color: int) -> Node is
+    let n = box(hsp(0.0))
+    n.w = w
+    n.h = h
+    n.bg = color
+    return n
+end
+
+pub fn ico(name: string, size: f64, color: int) -> Node is
+    let n = mk("icon")
+    n.s = name
+    n.fsz = size
+    n.fg = color
+    return n
+end
+
+pub fn scroll(id: string, child: Node) -> Node is
+    let n = mk("scroll")
+    n.id = id
+    n.kids = [child]
+    return n
+end
+
+;; popup bez przyciemnienia tła (menu)
+pub fn popup_at(child: Node, x: f64, y: f64, dismiss: string) -> Node is
+    let n = modal_at(child, x, y, dismiss)
+    n.scrim = 0.0
+    return n
+end
+
+;; Natywna wirtualna lista gui: `count` elementów po `item_h` px; `kids` to okno zaczynające się od indeksu `first`
+pub fn vlist(id: string, count: int, item_h: f64, first: int, kids: [Node]) -> Node is
+    let n = mk("vlist")
+    n.id = id
+    n.cnt = count
+    n.lh = item_h
+    n.first = first
+    n.kids = kids
+    return n
+end
+
+pub fn scroll_x(id: string, child: Node) -> Node is
+    let n = mk("scrollx")
+    n.id = id
+    n.kids = [child]
+    return n
+end
+
+pub fn input(id: string, placeholder: string, value: string) -> Node is
+    let n = mk("input")
+    n.id = id
+    n.s = placeholder
+    n.s2 = value
+    n.msg = id
+    n.msg2 = id + ":submit"
+    return n
+end
+
+pub fn modal_at(child: Node, x: f64, y: f64, dismiss: string) -> Node is
+    let n = mk("modal")
+    n.kids = [child]
+    n.mx = x
+    n.my = y
+    n.msg = dismiss
+    n.on = true
+    return n
+end
+
+;; ── modyfikatory (zwracają ten sam węzeł — łańcuchowanie) ──
+impl Node is
+    fn bgc(self, c: int) -> Node is
+        self.bg = c
+        return self
+    end
+    fn fgc(self, c: int) -> Node is
+        self.fg = c
+        return self
+    end
+    fn size(self, f: f64) -> Node is
+        self.fsz = f
+        return self
+    end
+    fn b(self) -> Node is
+        self.bold = true
+        return self
+    end
+    fn wd(self, v: f64) -> Node is
+        self.w = v
+        return self
+    end
+    fn ht(self, v: f64) -> Node is
+        self.h = v
+        return self
+    end
+    fn pad(self, v: f64) -> Node is
+        self.pl = v
+        self.pr = v
+        self.pt = v
+        self.pb = v
+        return self
+    end
+    fn padxy(self, x: f64, y: f64) -> Node is
+        self.pl = x
+        self.pr = x
+        self.pt = y
+        self.pb = y
+        return self
+    end
+    fn pad4(self, l: f64, t: f64, r: f64, b: f64) -> Node is
+        self.pl = l
+        self.pt = t
+        self.pr = r
+        self.pb = b
+        return self
+    end
+    fn spacing(self, v: f64) -> Node is
+        self.gap = v
+        return self
+    end
+    fn alignx(self, v: int) -> Node is
+        self.ax = v
+        return self
+    end
+    fn aligny(self, v: int) -> Node is
+        self.ay = v
+        return self
+    end
+    fn round(self, v: f64) -> Node is
+        self.radius = v
+        return self
+    end
+    fn border(self, w: f64, c: int) -> Node is
+        self.bw = w
+        self.bc = c
+        return self
+    end
+    fn nw(self) -> Node is
+        self.nowrap = true
+        return self
+    end
+    fn clipped(self) -> Node is
+        self.clip = true
+        return self
+    end
+    fn fw(self) -> Node is
+        self.fillw = true
+        return self
+    end
+    fn fh(self) -> Node is
+        self.fillh = true
+        return self
+    end
+    fn press(self, m: string) -> Node is
+        self.msg = m
+        return self
+    end
+    fn ident(self, v: string) -> Node is
+        self.id = v
+        return self
+    end
+    fn klass(self, v: string) -> Node is
+        self.cls = v
+        return self
+    end
+    fn line_h(self, v: f64) -> Node is
+        self.lh = v
+        return self
+    end
+    fn minwd(self, v: f64) -> Node is
+        self.minw = v
+        return self
+    end
+    fn maxwd(self, v: f64) -> Node is
+        self.maxw = v
+        return self
+    end
+end
+
+;; ── realizacja: Node → Element (właściciel: wołający; zwolnij Element_free) ──
+fn step(old: Element, nw: Element) -> Element is
+    Element_free(old)
+    return nw
+end
+
+fn style(e0: Element, n: Node) -> Element is
+    let mut e: Element = e0
+    if n.cls != "" is e = step(e, Element_class(e, n.cls)) end
+    if n.id != "" && n.kind != "scroll" && n.kind != "input" && n.kind != "vlist" is e = step(e, Element_id(e, n.id)) end
+    if n.bg >= 0 is e = step(e, Element_background(e, n.bg)) end
+    if n.fg >= 0 is e = step(e, Element_color(e, n.fg)) end
+    if n.fsz > 0.0 && n.kind != "icon" is e = step(e, Element_size(e, n.fsz)) end
+    if n.bold is e = step(e, Element_bold(e)) end
+    if n.lh > 0.0 is e = step(e, Element_line_height(e, n.lh)) end
+    if n.nowrap is e = step(e, Element_no_wrap(e)) end
+    if n.w >= 0.0 is
+        let l = fixed(n.w)
+        e = step(e, Element_width(e, l))
+        Length_free(l)
+    end
+    if n.h >= 0.0 is
+        let l = fixed(n.h)
+        e = step(e, Element_height(e, l))
+        Length_free(l)
+    end
+    if n.fillw is e = step(e, Element_fill_width(e)) end
+    if n.fillh is e = step(e, Element_fill_height(e)) end
+    if n.minw >= 0.0 is e = step(e, Element_min_width(e, n.minw)) end
+    if n.maxw >= 0.0 is e = step(e, Element_max_width(e, n.maxw)) end
+    if n.pl >= 0.0 || n.pr >= 0.0 || n.pt >= 0.0 || n.pb >= 0.0 is
+        let l = if n.pl < 0.0 then 0.0 else n.pl end
+        let t = if n.pt < 0.0 then 0.0 else n.pt end
+        let r = if n.pr < 0.0 then 0.0 else n.pr end
+        let b = if n.pb < 0.0 then 0.0 else n.pb end
+        e = step(e, Element_padding_4(e, t, r, b, l))
+    end
+    if n.gap >= 0.0 is e = step(e, Element_spacing(e, n.gap)) end
+    if n.ax >= 0 is e = step(e, Element_align_x(e, n.ax)) end
+    if n.ay >= 0 is e = step(e, Element_align_y(e, n.ay)) end
+    if n.radius >= 0.0 is e = step(e, Element_radius(e, n.radius)) end
+    if n.bw >= 0.0 is e = step(e, Element_border(e, n.bw, n.bc)) end
+    if n.clip is e = step(e, Element_clip(e)) end
+    if n.msg != "" && n.kind != "input" && n.kind != "modal" is e = step(e, Element_on_press(e, n.msg)) end
+    return e
+end
+
+pub fn realize(n: Node) -> Element is
+    if n.kind == "text" is
+        return style(text(n.s), n)
+    end
+    if n.kind == "icon" is
+        let mut e: Element = icon(n.s)
+        if n.fsz > 0.0 is e = step(e, Element_size(e, n.fsz)) end
+        return style(e, n)
+    end
+    if n.kind == "space" is
+        return style(space(), n)
+    end
+    if n.kind == "input" is
+        let mut e: Element = text_input(n.s, n.s2)
+        e = step(e, Element_id(e, n.id))
+        e = step(e, Element_on_input(e, n.msg))
+        e = step(e, Element_on_submit(e, n.msg2))
+        n.msg = ""
+        return style(e, n)
+    end
+    ;; kontenery
+    let list = List_Element_new()
+    for k in n.kids is
+        let ce = realize(k)
+        List_Element_push(list, ce)
+        Element_free(ce)
+    end
+    let mut e: Element = text("")
+    if n.kind == "row" is
+        Element_free(e)
+        e = row(list)
+    elsif n.kind == "col" is
+        Element_free(e)
+        e = column(list)
+    elsif n.kind == "stack" is
+        Element_free(e)
+        e = stack(list)
+    elsif n.kind == "box" is
+        Element_free(e)
+        let first = List_Element_get(list, 0)
+        e = container(first)
+    elsif n.kind == "scroll" is
+        Element_free(e)
+        let first = List_Element_get(list, 0)
+        e = scrollable(first)
+        e = step(e, Element_id(e, n.id))
+    elsif n.kind == "vlist" is
+        Element_free(e)
+        e = virtual_scrollable(n.cnt, n.lh, list)
+        e = step(e, Element_first_index(e, n.first))
+        e = step(e, Element_id(e, n.id))
+        e = step(e, Element_spacing(e, 0.0))
+        n.lh = -1.0
+    elsif n.kind == "scrollx" is
+        Element_free(e)
+        let first = List_Element_get(list, 0)
+        e = scrollable_x(first)
+        e = step(e, Element_id(e, n.id))
+    elsif n.kind == "modal" is
+        Element_free(e)
+        let first = List_Element_get(list, 0)
+        let mut pop: Element = container(first)
+        let st = Element_get_st(pop)
+        if n.mx >= 0.0 is Style_set_ml(st, n.mx) end
+        if n.my >= 0.0 is Style_set_mt(st, n.my) end
+        e = modal(pop, n.on)
+        Element_free(pop)
+        e = step(e, Element_on_dismiss(e, n.msg))
+        e = step(e, Element_scrim(e, n.scrim))
+        n.msg = ""
+        if n.mx >= 0.0 || n.my >= 0.0 is
+            let mst = Element_get_st(e)
+            Style_set_ax(mst, 0)
+            Style_set_ay(mst, 0)
+        end
+    end
+    List_Element_free(list)
+    return style(e, n)
+end
