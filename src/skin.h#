@@ -1,0 +1,125 @@
+use "std -> conv" from "conv"
+use "std -> strings" from "str"
+
+pub struct Theme is
+    pub name: string
+    pub dark: bool
+    pub bg: int
+    pub side: int
+    pub act: int
+    pub tabs: int
+    pub tab_on: int
+    pub tab_off: int
+    pub fg: int
+    pub dim: int
+    pub border: int
+    pub accent: int
+    pub status: int
+    pub status_fg: int
+    pub sel: int
+    pub linehl: int
+    pub gutter: int
+    pub gutter_on: int
+    pub caret: int
+    pub find_hl: int
+    pub menu: int
+    pub hover: int
+    pub input: int
+    pub danger: int
+    pub warn: int
+    pub ok: int
+    pub syn: [int]
+end
+
+;; kolejność syn: plain keyword type string comment number func op attr const head
+fn make(name: string, dark: bool, c: [int], syn: [int]) -> Theme is
+    return Theme {
+        name: name, dark: dark, bg: c[0], side: c[1], act: c[2], tabs: c[3], tab_on: c[4], tab_off: c[5],
+        fg: c[6], dim: c[7], border: c[8], accent: c[9], status: c[10], status_fg: c[11], sel: c[12],
+        linehl: c[13], gutter: c[14], gutter_on: c[15], caret: c[16], find_hl: c[17], menu: c[18],
+        hover: c[19], input: c[20], danger: c[21], warn: c[22], ok: c[23], syn: syn
+    }
+end
+
+pub fn dark_plus() -> Theme is
+    return make("Dark+", true,
+        [0x1E1E1EFF, 0x252526FF, 0x333333FF, 0x252526FF, 0x1E1E1EFF, 0x2D2D2DFF,
+         0xD4D4D4FF, 0x858585FF, 0x3C3C3CFF, 0x0E639CFF, 0x007ACCFF, 0xFFFFFFFF, 0x264F78FF,
+         0x2A2D2EFF, 0x858585FF, 0xC6C6C6FF, 0xAEAFADFF, 0x613214FF, 0x252526FF,
+         0x2A2D2EFF, 0x3C3C3CFF, 0xF48771FF, 0xCCA700FF, 0x89D185FF],
+        [0xD4D4D4FF, 0x569CD6FF, 0x4EC9B0FF, 0xCE9178FF, 0x6A9955FF, 0xB5CEA8FF, 0xDCDCAAFF, 0xD4D4D4FF, 0xC586C0FF, 0x4FC1FFFF, 0x569CD6FF])
+end
+
+pub fn light_plus() -> Theme is
+    return make("Light+", false,
+        [0xFFFFFFFF, 0xF3F3F3FF, 0x2C2C2CFF, 0xF3F3F3FF, 0xFFFFFFFF, 0xECECECFF,
+         0x333333FF, 0x6E7681FF, 0xD4D4D4FF, 0x005FB8FF, 0x007ACCFF, 0xFFFFFFFF, 0xADD6FFFF,
+         0xF2F2F2FF, 0x6E7681FF, 0x171184FF, 0x000000FF, 0xEA5C0055, 0xF3F3F3FF,
+         0xE8E8E8FF, 0xFFFFFFFF, 0xE51400FF, 0xBF8803FF, 0x388A34FF],
+        [0x333333FF, 0x0000FFFF, 0x267F99FF, 0xA31515FF, 0x008000FF, 0x098658FF, 0x795E26FF, 0x333333FF, 0xAF00DBFF, 0x0070C1FF, 0x0000FFFF])
+end
+
+pub fn monokai() -> Theme is
+    return make("Monokai", true,
+        [0x272822FF, 0x1E1F1CFF, 0x1E1F1CFF, 0x1E1F1CFF, 0x272822FF, 0x34352EFF,
+         0xF8F8F2FF, 0x90908AFF, 0x3E3D32FF, 0x75715EFF, 0xA6E22EFF, 0x272822FF, 0x49483EFF,
+         0x3E3D32FF, 0x90908AFF, 0xF8F8F2FF, 0xF8F8F0FF, 0x75715E88, 0x1E1F1CFF,
+         0x3E3D32FF, 0x34352EFF, 0xF92672FF, 0xE6DB74FF, 0xA6E22EFF],
+        [0xF8F8F2FF, 0xF92672FF, 0x66D9EFFF, 0xE6DB74FF, 0x75715EFF, 0xAE81FFFF, 0xA6E22EFF, 0xF8F8F2FF, 0xFD971FFF, 0xAE81FFFF, 0xA6E22EFF])
+end
+
+pub fn dracula() -> Theme is
+    return make("Dracula", true,
+        [0x282A36FF, 0x21222CFF, 0x191A21FF, 0x21222CFF, 0x282A36FF, 0x343746FF,
+         0xF8F8F2FF, 0x6272A4FF, 0x44475AFF, 0xBD93F9FF, 0xBD93F9FF, 0x282A36FF, 0x44475AFF,
+         0x44475A80, 0x6272A4FF, 0xF8F8F2FF, 0xF8F8F2FF, 0xFFB86C66, 0x21222CFF,
+         0x343746FF, 0x343746FF, 0xFF5555FF, 0xF1FA8CFF, 0x50FA7BFF],
+        [0xF8F8F2FF, 0xFF79C6FF, 0x8BE9FDFF, 0xF1FA8CFF, 0x6272A4FF, 0xBD93F9FF, 0x50FA7BFF, 0xFF79C6FF, 0xFFB86CFF, 0xBD93F9FF, 0xBD93F9FF])
+end
+
+pub fn nord() -> Theme is
+    return make("Nord", true,
+        [0x2E3440FF, 0x272C36FF, 0x242933FF, 0x272C36FF, 0x2E3440FF, 0x3B4252FF,
+         0xD8DEE9FF, 0x7B88A1FF, 0x3B4252FF, 0x5E81ACFF, 0x5E81ACFF, 0xECEFF4FF, 0x434C5EFF,
+         0x3B4252AA, 0x616E88FF, 0xD8DEE9FF, 0xD8DEE9FF, 0xEBCB8B55, 0x272C36FF,
+         0x3B4252FF, 0x3B4252FF, 0xBF616AFF, 0xEBCB8BFF, 0xA3BE8CFF],
+        [0xD8DEE9FF, 0x81A1C1FF, 0x8FBCBBFF, 0xA3BE8CFF, 0x616E88FF, 0xB48EADFF, 0x88C0D0FF, 0x81A1C1FF, 0xD08770FF, 0x81A1C1FF, 0x88C0D0FF])
+end
+
+pub fn theme_names() -> [string] is
+    return ["Dark+", "Light+", "Monokai", "Dracula", "Nord"]
+end
+
+pub fn by_name(n: string) -> Theme is
+    if n == "Light+" is return light_plus() end
+    if n == "Monokai" is return monokai() end
+    if n == "Dracula" is return dracula() end
+    if n == "Nord" is return nord() end
+    return dark_plus()
+end
+
+fn h2(v: int) -> string is
+    let s = conv::int_to_hex(v & 255)
+    if s.len() < 2 is return "0" + s end
+    return s
+end
+
+pub fn css_color(c: int) -> string is
+    return "#" + h2((c >> 24) & 255) + h2((c >> 16) & 255) + h2((c >> 8) & 255)
+end
+
+;; Arkusz CSS: stany hover/active dla klas używanych w widoku
+pub fn css(t: Theme) -> string is
+    let lb = "{"
+    let rb = "}"
+    let mut s: string = ""
+    s = s + ".hov:hover " + lb + " background: " + css_color(t.hover) + "; " + rb + "\n"
+    s = s + ".act:hover " + lb + " background: " + css_color(t.hover) + "; " + rb + "\n"
+    s = s + ".tab:hover " + lb + " background: " + css_color(t.tab_on) + "; " + rb + "\n"
+    s = s + ".item:hover " + lb + " background: " + css_color(t.accent) + "; color: #ffffff; " + rb + "\n"
+    s = s + ".mt:hover " + lb + " background: " + css_color(t.hover) + "; " + rb + "\n"
+    s = s + ".close:hover " + lb + " background: " + css_color(t.border) + "; " + rb + "\n"
+    s = s + ".stat:hover " + lb + " background: rgba(255,255,255,0.15); " + rb + "\n"
+    s = s + "text_input " + lb + " background: " + css_color(t.input) + "; color: " + css_color(t.fg) + "; border-radius: 3px; " + rb + "\n"
+    return s
+end
