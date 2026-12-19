@@ -1,0 +1,462 @@
+mod utf
+use "std -> strings" from "str"
+
+;; rodzaje tokenów
+pub fn K_PLAIN() -> int is return 0 end
+pub fn K_KEYWORD() -> int is return 1 end
+pub fn K_TYPE() -> int is return 2 end
+pub fn K_STRING() -> int is return 3 end
+pub fn K_COMMENT() -> int is return 4 end
+pub fn K_NUMBER() -> int is return 5 end
+pub fn K_FUNC() -> int is return 6 end
+pub fn K_OP() -> int is return 7 end
+pub fn K_ATTR() -> int is return 8 end
+pub fn K_CONST() -> int is return 9 end
+pub fn K_HEAD() -> int is return 10 end
+
+pub struct Hl is
+    pub texts: [string]
+    pub kinds: [int]
+    pub state: int
+end
+
+pub struct Spec is
+    pub lc: string
+    pub bo: string
+    pub bc: string
+    pub q: string
+    pub kw: string
+    pub ty: string
+    pub cn: string
+    pub caps: bool
+    pub attr: bool
+    pub prop: bool
+end
+
+;; ── wykrywanie języka ──────────────────────────────────────
+pub fn detect(path: string) -> string is
+    let mut name: string = path
+    let sl = path.index_of("/")
+    if sl >= 0 is
+        let parts = str::split(path, "/")
+        name = parts[parts.len() - 1]
+    end
+    if name == "Bit.hk" || name.ends_with(".hk") is return "bithk" end
+    if name == "Makefile" || name == "makefile" is return "shell" end
+    if name == "Dockerfile" is return "shell" end
+    let dot = str::split(name, ".")
+    if dot.len() < 2 is return "text" end
+    let ext = str::to_lower(dot[dot.len() - 1])
+    if ext == "h#" is return "h#" end
+    if ext == "hcs" is return "hcs" end
+    if ext == "hl" is return "hl" end
+    if ext == "hlib" is return "hlib" end
+    if ext == "md" || ext == "markdown" is return "markdown" end
+    if ext == "json" || ext == "jsonc" is return "json" end
+    if ext == "toml" || ext == "ini" || ext == "conf" || ext == "cfg" is return "toml" end
+    if ext == "yaml" || ext == "yml" is return "yaml" end
+    if ext == "py" is return "python" end
+    if ext == "rs" is return "rust" end
+    if ext == "c" || ext == "h" is return "c" end
+    if ext == "cpp" || ext == "cc" || ext == "hpp" || ext == "cxx" is return "cpp" end
+    if ext == "js" || ext == "mjs" || ext == "jsx" || ext == "ts" || ext == "tsx" is return "js" end
+    if ext == "sh" || ext == "bash" || ext == "zsh" is return "shell" end
+    if ext == "lua" is return "lua" end
+    if ext == "html" || ext == "htm" || ext == "xml" || ext == "svg" is return "html" end
+    if ext == "css" || ext == "scss" is return "css" end
+    if ext == "go" is return "go" end
+    if ext == "java" || ext == "kt" || ext == "cs" is return "java" end
+    return "text"
+end
+
+pub fn lang_name(l: string) -> string is
+    if l == "h#" is return "H#" end
+    if l == "hcs" is return "HackerScript" end
+    if l == "hl" is return "Hacker Lang" end
+    if l == "bithk" is return "Bit.hk" end
+    if l == "hlib" is return "HLIB archive" end
+    if l == "markdown" is return "Markdown" end
+    if l == "json" is return "JSON" end
+    if l == "toml" is return "TOML / INI" end
+    if l == "yaml" is return "YAML" end
+    if l == "python" is return "Python" end
+    if l == "rust" is return "Rust" end
+    if l == "c" is return "C" end
+    if l == "cpp" is return "C++" end
+    if l == "js" is return "JavaScript / TS" end
+    if l == "shell" is return "Shell" end
+    if l == "lua" is return "Lua" end
+    if l == "html" is return "HTML / XML" end
+    if l == "css" is return "CSS" end
+    if l == "go" is return "Go" end
+    if l == "java" is return "Java / C#" end
+    return "Plain Text"
+end
+
+pub fn comment_prefix(l: string) -> string is
+    if l == "h#" is return ";;" end
+    if l == "hcs" is return "!!" end
+    if l == "bithk" is return "!" end
+    if l == "hl" || l == "toml" || l == "yaml" || l == "python" || l == "shell" is return "#" end
+    if l == "lua" is return "--" end
+    if l == "rust" || l == "c" || l == "cpp" || l == "js" || l == "go" || l == "java" is return "//" end
+    return ""
+end
+
+;; ── specyfikacje języków ───────────────────────────────────
+pub fn spec_for(l: string) -> Spec is
+    if l == "h#" is
+        return Spec {
+            lc: ";; ///", bo: "//", bc: "\\\\", q: "\"",
+            kw: " fn let mut pub struct impl enum trait is end if elsif else for while loop match return break continue use from mod async await unsafe extern static dynamic in as where defer errdefer using type const move spawn select unwrap not and or ",
+            ty: " int uint f64 f32 bool string bytes i8 i16 i32 i64 u8 u16 u32 u64 any Self ",
+            cn: " true false nil self ", caps: true, attr: true, prop: false }
+    end
+    if l == "hcs" is
+        return Spec {
+            lc: "!!", bo: "", bc: "", q: "\"",
+            kw: " fun let if else while for in match end get include const struct impl pub native return break continue and or not Some None Ok Err import as enum trait ",
+            ty: " Int Float Str Bool List Dict Option Result Element Message App ",
+            cn: " true false self ", caps: true, attr: false, prop: false }
+    end
+    if l == "hl" is
+        return Spec {
+            lc: "#", bo: "", bc: "", q: "\"'",
+            kw: " fun let if else for while in return use import mod end do then done case esac ",
+            ty: "", cn: " true false null ", caps: false, attr: false, prop: false }
+    end
+    if l == "python" is
+        return Spec {
+            lc: "#", bo: "", bc: "", q: "\"'",
+            kw: " def class if elif else for while return import from as try except finally with lambda yield pass break continue in is not and or del global nonlocal raise assert async await ",
+            ty: " int str float bool list dict set tuple object bytes ",
+            cn: " True False None self ", caps: true, attr: false, prop: false }
+    end
+    if l == "rust" is
+        return Spec {
+            lc: "//", bo: "/*", bc: "*/", q: "\"",
+            kw: " fn let mut pub struct impl enum trait if else for while loop match return break continue use mod as where unsafe extern static const move async await dyn ref type crate super in ",
+            ty: " i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64 bool char str String Vec Option Result Box Self ",
+            cn: " true false None Some Ok Err self ", caps: true, attr: true, prop: false }
+    end
+    if l == "c" || l == "cpp" is
+        return Spec {
+            lc: "//", bo: "/*", bc: "*/", q: "\"'",
+            kw: " if else for while do switch case default break continue return goto struct union enum typedef static const extern inline sizeof class public private protected namespace template typename using new delete virtual override auto constexpr nullptr try catch throw ",
+            ty: " int char short long float double void unsigned signed bool size_t uint8_t uint16_t uint32_t uint64_t int8_t int16_t int32_t int64_t string vector map ",
+            cn: " true false NULL nullptr ", caps: false, attr: false, prop: false }
+    end
+    if l == "js" is
+        return Spec {
+            lc: "//", bo: "/*", bc: "*/", q: "\"'`",
+            kw: " function const let var if else for while do return break continue switch case default new class extends import export from as async await try catch finally throw typeof instanceof in of this super interface type enum implements ",
+            ty: " string number boolean any void never unknown Promise Array Object ",
+            cn: " true false null undefined NaN ", caps: true, attr: false, prop: false }
+    end
+    if l == "shell" is
+        return Spec {
+            lc: "#", bo: "", bc: "", q: "\"'",
+            kw: " if then else elif fi for while do done case esac in function return exit export local source alias unset echo cd ",
+            ty: "", cn: " true false ", caps: false, attr: false, prop: false }
+    end
+    if l == "lua" is
+        return Spec {
+            lc: "--", bo: "", bc: "", q: "\"'",
+            kw: " function local if then else elseif end for while do repeat until return break in and or not goto ",
+            ty: "", cn: " true false nil ", caps: false, attr: false, prop: false }
+    end
+    if l == "go" is
+        return Spec {
+            lc: "//", bo: "/*", bc: "*/", q: "\"`'",
+            kw: " func var const type struct interface map chan if else for range switch case default return break continue go defer select package import fallthrough ",
+            ty: " int int8 int16 int32 int64 uint uint8 uint16 uint32 uint64 float32 float64 string bool byte rune error any ",
+            cn: " true false nil iota ", caps: false, attr: false, prop: false }
+    end
+    if l == "java" is
+        return Spec {
+            lc: "//", bo: "/*", bc: "*/", q: "\"'",
+            kw: " class interface enum extends implements public private protected static final abstract void if else for while do switch case default return break continue new try catch finally throw throws import package this super var fun val namespace using ",
+            ty: " int long short byte float double boolean char String Object List Map ",
+            cn: " true false null ", caps: true, attr: false, prop: false }
+    end
+    if l == "json" is
+        return Spec { lc: "", bo: "", bc: "", q: "\"", kw: "", ty: "", cn: " true false null ", caps: false, attr: false, prop: true }
+    end
+    if l == "yaml" is
+        return Spec { lc: "#", bo: "", bc: "", q: "\"'", kw: "", ty: "", cn: " true false null yes no ", caps: false, attr: false, prop: true }
+    end
+    if l == "toml" is
+        return Spec { lc: "# ;", bo: "", bc: "", q: "\"'", kw: "", ty: "", cn: " true false ", caps: false, attr: false, prop: true }
+    end
+    if l == "css" is
+        return Spec { lc: "", bo: "/*", bc: "*/", q: "\"'", kw: " important ", ty: "", cn: "", caps: false, attr: false, prop: true }
+    end
+    if l == "html" is
+        return Spec { lc: "", bo: "<!--", bc: "-->", q: "\"'", kw: "", ty: "", cn: "", caps: false, attr: false, prop: false }
+    end
+    return Spec { lc: "", bo: "", bc: "", q: "", kw: "", ty: "", cn: "", caps: false, attr: false, prop: false }
+end
+
+;; czy język ma konstrukcje wielowierszowe (wtedy śledzimy stan między liniami)
+pub fn is_stateful(l: string) -> bool is
+    if l == "markdown" is return true end
+    let s = spec_for(l)
+    return s.bo != ""
+end
+
+fn push_run(h: Hl, line: string, a: int, b: int, kind: int) is
+    if b <= a is return end
+    let n = h.kinds.len()
+    if n > 0 && h.kinds[n - 1] == kind is
+        h.texts[n - 1] = h.texts[n - 1] + line[a..b]
+    else
+        h.texts.push(line[a..b])
+        h.kinds.push(kind)
+    end
+end
+
+fn starts_at(line: string, i: int, p: string) -> bool is
+    if p == "" is return false end
+    if i + p.len() > line.len() is return false end
+    return line[i..i + p.len()] == p
+end
+
+;; czy któryś z prefiksów (oddzielonych spacją) zaczyna się w pozycji i
+fn any_prefix_at(line: string, i: int, prefixes: string) -> bool is
+    if prefixes == "" is return false end
+    for p in str::split(prefixes, " ") is
+        if p != "" && starts_at(line, i, p) is return true end
+    end
+    return false
+end
+
+fn next_nonspace(line: string, i: int) -> int is
+    let mut k: int = i
+    while k < line.len() && utf::is_space_b(utf::byte_at(line, k)) is k += 1 end
+    return k
+end
+
+;; ── Bit.hk ─────────────────────────────────────────────────
+fn scan_bithk(line: string) -> Hl is
+    let h = Hl { texts: [], kinds: [], state: 0 }
+    let t = str::trim_start(line)
+    let ind = line.len() - t.len()
+    push_run(h, line, 0, ind, 0)
+    if t == "" is return h end
+    if t.starts_with("!") is
+        push_run(h, line, ind, line.len(), 4)
+        return h
+    end
+    if t.starts_with("[") is
+        push_run(h, line, ind, line.len(), 2)
+        return h
+    end
+    let arrow = t.starts_with("--> ") || t.starts_with("-> ")
+    if arrow is
+        let ar = t.index_of(" ") + 1
+        push_run(h, line, ind, ind + ar, 7)
+        let rest = t[ar..t.len()]
+        let eq = rest.index_of("=>")
+        if eq >= 0 is
+            push_run(h, line, ind + ar, ind + ar + eq, 6)
+            push_run(h, line, ind + ar + eq, ind + ar + eq + 2, 7)
+            let val = rest[eq + 2..rest.len()]
+            let vs = line.len() - val.len()
+            let vt = str::trim(val)
+            let mut kind: int = 3
+            if vt == "true" || vt == "false" is kind = 9 end
+            if str::is_numeric(vt) is kind = 5 end
+            push_run(h, line, vs, line.len(), kind)
+        else
+            push_run(h, line, ind + ar, line.len(), 6)
+        end
+        return h
+    end
+    push_run(h, line, ind, line.len(), 0)
+    return h
+end
+
+;; ── Markdown ───────────────────────────────────────────────
+fn scan_markdown(line: string, state: int) -> Hl is
+    let h = Hl { texts: [], kinds: [], state: state }
+    let t = str::trim_start(line)
+    if t.starts_with("```") is
+        push_run(h, line, 0, line.len(), 3)
+        if state == 2 is h.state = 0 else h.state = 2 end
+        return h
+    end
+    if state == 2 is
+        push_run(h, line, 0, line.len(), 3)
+        return h
+    end
+    if t.starts_with("#") is
+        push_run(h, line, 0, line.len(), 10)
+        return h
+    end
+    if t.starts_with("> ") is
+        push_run(h, line, 0, line.len(), 4)
+        return h
+    end
+    let ind = line.len() - t.len()
+    let mut start: int = 0
+    if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") is
+        push_run(h, line, 0, ind + 2, 7)
+        start = ind + 2
+    end
+    ;; inline code `...` i **pogrubienie**
+    let n = line.len()
+    let mut i: int = start
+    let mut run: int = start
+    while i < n is
+        let c = line[i..i + 1]
+        if c == "`" is
+            let e = line[i + 1..n].index_of("`")
+            if e >= 0 is
+                push_run(h, line, run, i, 0)
+                push_run(h, line, i, i + e + 2, 3)
+                i = i + e + 2
+                run = i
+                continue
+            end
+        end
+        if starts_at(line, i, "**") is
+            let e = line[i + 2..n].index_of("**")
+            if e >= 0 is
+                push_run(h, line, run, i, 0)
+                push_run(h, line, i, i + e + 4, 1)
+                i = i + e + 4
+                run = i
+                continue
+            end
+        end
+        i += 1
+    end
+    push_run(h, line, run, n, 0)
+    return h
+end
+
+;; ── skaner ogólny ──────────────────────────────────────────
+pub fn highlight(lang: string, line: string, state: int) -> Hl is
+    if lang == "bithk" is return scan_bithk(line) end
+    if lang == "markdown" is return scan_markdown(line, state) end
+    let s = spec_for(lang)
+    let h = Hl { texts: [], kinds: [], state: state }
+    let n = line.len()
+    let mut i: int = 0
+    let mut st: int = state
+    if st == 1 is
+        let e = line.index_of(s.bc)
+        if s.bc == "" || e < 0 is
+            push_run(h, line, 0, n, 4)
+            return h
+        end
+        push_run(h, line, 0, e + s.bc.len(), 4)
+        i = e + s.bc.len()
+        st = 0
+    end
+    while i < n is
+        let b = utf::byte_at(line, i)
+        if utf::is_space_b(b) is
+            let mut k: int = i
+            while k < n && utf::is_space_b(utf::byte_at(line, k)) is k += 1 end
+            push_run(h, line, i, k, 0)
+            i = k
+            continue
+        end
+        ;; komentarz liniowy
+        if any_prefix_at(line, i, s.lc) is
+            push_run(h, line, i, n, 4)
+            i = n
+            continue
+        end
+        ;; komentarz blokowy
+        if s.bo != "" && starts_at(line, i, s.bo) is
+            let rest = line[i + s.bo.len()..n]
+            let e = rest.index_of(s.bc)
+            if e < 0 is
+                push_run(h, line, i, n, 4)
+                st = 1
+                i = n
+            else
+                let stop = i + s.bo.len() + e + s.bc.len()
+                push_run(h, line, i, stop, 4)
+                i = stop
+            end
+            continue
+        end
+        ;; atrybut #[...]
+        if s.attr && b == 35 && i + 1 < n && line[i + 1..i + 2] == "[" is
+            let e = line[i..n].index_of("]")
+            let mut stop: int = n
+            if e >= 0 is stop = i + e + 1 end
+            push_run(h, line, i, stop, 8)
+            i = stop
+            continue
+        end
+        ;; napis
+        if s.q != "" && s.q.contains(line[i..i + 1]) is
+            let qc = line[i..i + 1]
+            let mut k: int = i + 1
+            while k < n && line[k..k + 1] != qc is
+                if line[k..k + 1] == "\\" is k += 1 end
+                k += 1
+            end
+            let mut stop: int = k + 1
+            if stop > n is stop = n end
+            let mut kind: int = 3
+            if s.prop is
+                let nn = next_nonspace(line, stop)
+                if nn < n && line[nn..nn + 1] == ":" is kind = 2 end
+            end
+            push_run(h, line, i, stop, kind)
+            i = stop
+            continue
+        end
+        ;; liczba
+        if utf::is_digit_b(b) is
+            let mut k: int = i
+            while k < n && (utf::is_word_b(utf::byte_at(line, k)) || line[k..k + 1] == ".") is k += 1 end
+            push_run(h, line, i, k, 5)
+            i = k
+            continue
+        end
+        ;; identyfikator
+        if utf::is_ident_start_b(b) is
+            let mut k: int = i
+            while k < n && utf::is_word_b(utf::byte_at(line, k)) is k += 1 end
+            let w = line[i..k]
+            let key = " " + w + " "
+            let mut kind: int = 0
+            let nn = next_nonspace(line, k)
+            let nxt = nn < n
+            if s.kw.contains(key) is kind = 1
+            elsif s.ty.contains(key) is kind = 2
+            elsif s.cn.contains(key) is kind = 9
+            elsif nxt && line[nn..nn + 1] == "(" is kind = 6
+            elsif s.prop && nxt && line[nn..nn + 1] == ":" is kind = 2
+            elsif s.prop && nxt && line[nn..nn + 1] == "=" && lang == "toml" is kind = 2
+            elsif s.caps && utf::byte_at(w, 0) >= 65 && utf::byte_at(w, 0) <= 90 is kind = 2
+            end
+            push_run(h, line, i, k, kind)
+            i = k
+            continue
+        end
+        ;; operator / interpunkcja
+        let nb = utf::next_boundary(line, i)
+        push_run(h, line, i, nb, 7)
+        i = nb
+    end
+    h.state = st
+    return h
+end
+
+;; stan na końcu linii — szybka ścieżka: bez znaczników bloku stan się nie zmienia
+pub fn state_after(lang: string, line: string, state: int) -> int is
+    if lang != "markdown" is
+        let s = spec_for(lang)
+        if s.bo == "" is return 0 end
+        if state == 0 && !line.contains(s.bo) is return 0 end
+        if state == 1 && !line.contains(s.bc) is return 1 end
+    end
+    return highlight(lang, line, state).state
+end
