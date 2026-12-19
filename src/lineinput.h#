@@ -1,0 +1,147 @@
+mod utf
+use "std -> strings" from "str"
+
+pub struct LI is
+    pub t: string
+    pub c: int
+    pub a: int
+end
+
+pub fn li_new(t: string) -> LI is
+    return LI { t: t, c: t.len(), a: t.len() }
+end
+
+impl LI is
+    fn has_sel(self) -> bool is
+        return self.c != self.a
+    end
+    fn lo(self) -> int is
+        if self.c < self.a is return self.c end
+        return self.a
+    end
+    fn hi(self) -> int is
+        if self.c > self.a is return self.c end
+        return self.a
+    end
+    fn sel_text(self) -> string is
+        return self.t[self.lo()..self.hi()]
+    end
+    fn set(self, t: string) is
+        self.t = t
+        self.c = t.len()
+        self.a = t.len()
+    end
+    fn delete_sel(self) -> bool is
+        if !self.has_sel() is return false end
+        let lo = self.lo()
+        let hi = self.hi()
+        self.t = self.t[0..lo] + self.t[hi..self.t.len()]
+        self.c = lo
+        self.a = lo
+        return true
+    end
+    fn insert(self, s: string) is
+        self.delete_sel()
+        self.t = self.t[0..self.c] + s + self.t[self.c..self.t.len()]
+        self.c += s.len()
+        self.a = self.c
+    end
+    fn backspace(self) is
+        if self.delete_sel() is return end
+        if self.c == 0 is return end
+        let p = utf::prev_boundary(self.t, self.c)
+        self.t = self.t[0..p] + self.t[self.c..self.t.len()]
+        self.c = p
+        self.a = p
+    end
+    fn del(self) is
+        if self.delete_sel() is return end
+        if self.c >= self.t.len() is return end
+        let n = utf::next_boundary(self.t, self.c)
+        self.t = self.t[0..self.c] + self.t[n..self.t.len()]
+    end
+    fn move_to(self, p: int, ext: bool) is
+        self.c = p
+        if !ext is self.a = p end
+    end
+    fn left(self, ext: bool) is
+        if self.has_sel() && !ext is
+            self.move_to(self.lo(), false)
+            return
+        end
+        if self.c > 0 is self.move_to(utf::prev_boundary(self.t, self.c), ext) end
+    end
+    fn right(self, ext: bool) is
+        if self.has_sel() && !ext is
+            self.move_to(self.hi(), false)
+            return
+        end
+        if self.c < self.t.len() is self.move_to(utf::next_boundary(self.t, self.c), ext) end
+    end
+    fn home(self, ext: bool) is
+        self.move_to(0, ext)
+    end
+    fn end_(self, ext: bool) is
+        self.move_to(self.t.len(), ext)
+    end
+    fn word_left(self, ext: bool) is
+        self.move_to(utf::word_left(self.t, self.c), ext)
+    end
+    fn word_right(self, ext: bool) is
+        self.move_to(utf::word_right(self.t, self.c), ext)
+    end
+    fn select_all(self) is
+        self.a = 0
+        self.c = self.t.len()
+    end
+    fn del_word_left(self) is
+        if self.delete_sel() is return end
+        let p = utf::word_left(self.t, self.c)
+        self.t = self.t[0..p] + self.t[self.c..self.t.len()]
+        self.c = p
+        self.a = p
+    end
+end
+
+;; Obsługa klawisza. Zwraca true jeśli klawisz został zużyty.
+;; k = znormalizowana nazwa (ArrowLeft, Backspace, "a"...), typed = wpisany tekst
+pub fn li_key(li: LI, k: string, typed: string, ctrl: bool, shift: bool) -> bool is
+    if k == "ArrowLeft" is
+        if ctrl is li.word_left(shift) else li.left(shift) end
+        return true
+    end
+    if k == "ArrowRight" is
+        if ctrl is li.word_right(shift) else li.right(shift) end
+        return true
+    end
+    if k == "Home" is
+        li.home(shift)
+        return true
+    end
+    if k == "End" is
+        li.end_(shift)
+        return true
+    end
+    if k == "Backspace" is
+        if ctrl is li.del_word_left() else li.backspace() end
+        return true
+    end
+    if k == "Delete" is
+        li.del()
+        return true
+    end
+    if ctrl && k == "a" is
+        li.select_all()
+        return true
+    end
+    if ctrl is return false end
+    if typed != "" && typed != "\n" && typed != "\t" && utf::byte_at(typed, 0) >= 32 is
+        li.insert(typed)
+        return true
+    end
+    if k == "Space" is
+        li.insert(" ")
+        return true
+    end
+    return false
+end
