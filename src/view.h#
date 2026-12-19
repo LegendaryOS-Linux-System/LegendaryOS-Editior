@@ -1,0 +1,905 @@
+use "hlib -> gui"
+mod utf
+mod doc
+mod edit
+mod syntax
+mod search
+mod skin
+mod lineinput
+mod ed
+mod node
+use "std -> strings" from "str"
+use "std -> path"
+use "std -> conv" from "conv"
+
+pub fn ACT_W() -> f64 is return 48.0 end
+pub fn MENU_H() -> f64 is return 28.0 end
+pub fn TAB_H() -> f64 is return 35.0 end
+pub fn CRUMB_H() -> f64 is return 22.0 end
+pub fn STAT_H() -> f64 is return 22.0 end
+pub fn SB_PAD() -> f64 is return 12.0 end
+
+pub struct Vw is
+    pub probe: Element
+    pub uprobe: Element
+    pub w: f64
+    pub h: f64
+    pub scroll_y: f64
+    pub first: int
+    pub last: int
+end
+
+pub fn lh(st: ed::St) -> f64 is
+    return ffloor(st.font * 1.55 + 0.5)
+end
+
+pub fn unit(st: ed::St) -> f64 is
+    return st.font * 0.56
+end
+
+pub fn gutter_w(st: ed::St, n: int) -> f64 is
+    if !st.line_numbers is return 14.0 end
+    let mut digits: int = 3
+    if n >= 1000 is digits = 4 end
+    if n >= 10000 is digits = 5 end
+    if n >= 100000 is digits = 6 end
+    return to_f(digits) * st.font * 0.62 + 30.0
+end
+
+fn to_f(n: int) -> f64 is
+    return n + 0.0
+end
+
+pub fn editor_left(st: ed::St) -> f64 is
+    let mut x: f64 = ACT_W()
+    if st.side_on is x = x + st.side_w end
+    return x
+end
+
+pub fn editor_top(st: ed::St) -> f64 is
+    return MENU_H() + TAB_H() + CRUMB_H()
+end
+
+pub fn editor_h(st: ed::St, wh: f64) -> f64 is
+    let mut h: f64 = wh - MENU_H() - TAB_H() - CRUMB_H() - STAT_H()
+    if st.panel_on is h = h - st.panel_h end
+    if h < 60.0 is h = 60.0 end
+    return h
+end
+
+;; ── pomiar tekstu ──────────────────────────────────────────
+fn disp(s: string) -> string is
+    if s.contains("\t") is return str::replace_all(s, "\t", " ") end
+    return s
+end
+
+fn pw(v: Vw, s: string, nchars: int) -> f64 is
+    if nchars <= 0 is return 0.0 end
+    return text_prefix_w(v.probe, s, nchars)
+end
+
+;; x (px od początku linii, bez przesunięcia poziomego) dla kolumny bajtowej col
+pub fn x_of(v: Vw, st: ed::St, d: doc::Doc, r: int, col: int) -> f64 is
+    let line = d.lines[r]
+    let il = utf::indent_len(line)
+    let u = unit(st)
+    if col <= il is
+        return to_f(utf::visual_col(line, col, d.tab_w)) * u
+    end
+    let ind = to_f(utf::visual_col(line, il, d.tab_w)) * u
+    let rest = disp(line[il..line.len()])
+    let n = utf::chars_before(rest, col - il)
+    return ind + pw(v, rest, n)
+end
+
+;; kolumna bajtowa dla x (px od początku linii)
+pub fn col_at(v: Vw, st: ed::St, d: doc::Doc, r: int, x: f64) -> int is
+    let line = d.lines[r]
+    if x <= 0.0 is return 0 end
+    let il = utf::indent_len(line)
+    let u = unit(st)
+    let ind = to_f(utf::visual_col(line, il, d.tab_w)) * u
+    if x < ind is
+        let vc = conv::float_to_int(fround(x / u))
+        let c = utf::col_for_visual(line, vc, d.tab_w)
+        if c > il is return il end
+        return c
+    end
+    let rest = disp(line[il..line.len()])
+    let total = utf::char_count(rest)
+    let target = x - ind
+    let mut lo: int = 0
+    let mut hi: int = total
+    while lo < hi is
+        let mid = (lo + hi) / 2
+        if pw(v, rest, mid) < target is lo = mid + 1 else hi = mid end
+    end
+    let mut best: int = lo
+    if lo > 0 is
+        let a = pw(v, rest, lo - 1)
+        let b = pw(v, rest, lo)
+        if target - a < b - target is best = lo - 1 end
+    end
+    return il + utf::byte_of_char(rest, best)
+end
+
+;; ── linia kodu ─────────────────────────────────────────────
+fn syn_color(st: ed::St, kind: int) -> int is
+    if kind < 0 || kind >= st.th.syn.len() is return st.th.fg end
+    return st.th.syn[kind]
+end
+
+fn rect_at(x: f64, w: f64, h: f64, color: int) -> node::Node is
+    return node::hrow([node::hsp(x), node::rect(w, h, color)]).spacing(0.0)
+end
+
+;; tokeny linii jako węzły tekstu, z obcięciem poziomym [hx, hx+vw]
+fn code_runs(v: Vw, st: ed::St, d: doc::Doc, r: int, hl: syntax::Hl) -> [node::Node] is
+    let line = d.lines[r]
+    let il = utf::indent_len(line)
+    let u = unit(st)
+    let ind = to_f(utf::visual_col(line, il, d.tab_w)) * u
+    let mut out: [node::Node] = []
+    let rest = disp(line[il..line.len()])
+    let mut start_b: int = il
+    let mut end_b: int = line.len()
+    let mut lead: f64 = ind - st.hx
+    if lead < 0.0 is lead = 0.0 end
+    let total = utf::char_count(rest)
+    let long = total > 220
+    if st.hx > ind && total > 0 is
+        let want = st.hx - ind
+        let mut lo: int = 0
+        let mut hi: int = total
+        while lo < hi is
+            let mid = (lo + hi) / 2
+            if pw(v, rest, mid) < want is lo = mid + 1 else hi = mid end
+        end
+        start_b = il + utf::byte_of_char(rest, lo)
+        lead = pw(v, rest, lo) - want
+        if lead < 0.0 is lead = 0.0 end
+    end
+    if long is
+        let want = st.hx - ind + st.vw + 60.0
+        let mut lo: int = 0
+        let mut hi: int = total
+        while lo < hi is
+            let mid = (lo + hi) / 2
+            if pw(v, rest, mid) < want is lo = mid + 1 else hi = mid end
+        end
+        let eb = il + utf::byte_of_char(rest, lo)
+        if eb < end_b is end_b = eb end
+    end
+    if lead > 0.0 is out.push(node::hsp(lead)) end
+    let mut pos: int = 0
+    let mut i: int = 0
+    while i < hl.texts.len() is
+        let t = hl.texts[i]
+        let a = pos
+        let b = pos + t.len()
+        pos = b
+        let sa = if a < start_b then start_b else a end
+        let sb = if b > end_b then end_b else b end
+        if sb > sa is
+            let piece = disp(line[sa..sb])
+            let kind = hl.kinds[i]
+            let mut n = node::txt(piece).fgc(syn_color(st, kind)).size(st.font).nw()
+            if kind == 10 is n = n.b() end
+            out.push(n)
+        end
+        i += 1
+    end
+    return out
+end
+
+;; Jedna linia edytora: numer + warstwy (zaznaczenie, dopasowania, tekst, kursor)
+fn editor_line(v: Vw, st: ed::St, d: doc::Doc, r: int, hl: syntax::Hl, gw: f64, brk: [int], show_caret: bool) -> node::Node is
+    let h = lh(st)
+    let th = st.th
+    let is_cur = r == d.row
+    let line = d.lines[r]
+    let mut layers: [node::Node] = []
+    ;; podświetlenie dopasowań Znajdź
+    if st.find_on && st.q_find.t != "" is
+        let needle = st.q_find.t
+        let mut from: int = 0
+        let mut cnt: int = 0
+        while cnt < 40 is
+            let c = search::find_in_line(line, needle, from, st.find_cs, st.find_ww)
+            if c < 0 is break end
+            let x1 = x_of(v, st, d, r, c) - st.hx
+            let x2 = x_of(v, st, d, r, c + needle.len()) - st.hx
+            if x2 > 0.0 && x1 < st.vw + 20.0 is
+                layers.push(rect_at(x1, x2 - x1, h, th.find_hl))
+            end
+            from = c + needle.len()
+            cnt += 1
+        end
+    end
+    ;; zaznaczenie
+    if d.has_sel() is
+        let s = d.sel_range()
+        if r >= s[0] && r <= s[2] is
+            let a = if r == s[0] then s[1] else 0 end
+            let b = if r == s[2] then s[3] else line.len() end
+            let x1 = x_of(v, st, d, r, a) - st.hx
+            let mut x2 = x_of(v, st, d, r, b) - st.hx
+            if r < s[2] is x2 = x2 + 7.0 end
+            if x2 > x1 is layers.push(rect_at(x1, x2 - x1, h, th.sel)) end
+        end
+    end
+    ;; nawiasy
+    if brk[0] >= 0 is
+        if r == brk[0] is
+            let x1 = x_of(v, st, d, r, brk[1]) - st.hx
+            let x2 = x_of(v, st, d, r, brk[1] + 1) - st.hx
+            layers.push(rect_at(x1, x2 - x1, h, th.find_hl))
+        end
+        if r == brk[2] is
+            let x1 = x_of(v, st, d, r, brk[3]) - st.hx
+            let x2 = x_of(v, st, d, r, brk[3] + 1) - st.hx
+            layers.push(rect_at(x1, x2 - x1, h, th.find_hl))
+        end
+    end
+    let runs = code_runs(v, st, d, r, hl)
+    layers.push(node::hrow(runs).spacing(0.0).ht(h).aligny(1))
+    if show_caret && is_cur is
+        let cx = x_of(v, st, d, r, d.col) - st.hx
+        layers.push(rect_at(cx, 2.0, h, th.caret))
+    end
+    let code = node::layers(layers).fw().ht(h).clipped()
+    let mut cellbg: int = -1
+    if is_cur && !d.has_sel() is cellbg = th.linehl end
+    let mut gcol: int = th.gutter
+    if is_cur is gcol = th.gutter_on end
+    let mut kids: [node::Node] = []
+    if st.line_numbers is
+        kids.push(node::box(node::txt(to_string(r + 1)).fgc(gcol).size(st.font).nw()).wd(gw).ht(h).alignx(2).aligny(1).pad4(0.0, 0.0, 14.0, 0.0))
+    else
+        kids.push(node::hsp(gw))
+    end
+    kids.push(code)
+    let mut row = node::hrow(kids).spacing(0.0).ht(h).fw().ident("ln:" + to_string(r)).press("ln:" + to_string(r))
+    if cellbg >= 0 is row = row.bgc(cellbg) end
+    return row
+end
+
+;; Edytor: wirtualizowana lista linii w przewijanym kontenerze (id "ed")
+pub fn editor_view(v: Vw, st: ed::St, d: doc::Doc, focus_ed: bool) -> node::Node is
+    let h = lh(st)
+    let n = d.lines.len()
+    let gw = gutter_w(st, n)
+    let vh = editor_h(st, v.h)
+    let rows = conv::float_to_int(ffloor(vh / h)) + 1
+    let mut first: int = conv::float_to_int(ffloor(v.scroll_y / h)) - 4
+    if first < 0 is first = 0 end
+    let mut last: int = first + rows + 9
+    if last > n is last = n end
+    v.first = first
+    v.last = last
+    ;; stan składni na początku pierwszej widocznej linii
+    let mut state: int = 0
+    if syntax::is_stateful(d.lang) is
+        if d.hl_valid > d.hl_states.len() - 1 is d.hl_valid = d.hl_states.len() - 1 end
+        let mut i: int = d.hl_valid
+        while i < first is
+            let s0 = d.hl_states[i]
+            let s1 = syntax::state_after(d.lang, d.lines[i], s0)
+            if i + 1 >= d.hl_states.len() is d.hl_states.push(s1) else d.hl_states[i + 1] = s1 end
+            i += 1
+            d.hl_valid = i
+        end
+        if first < d.hl_states.len() is state = d.hl_states[first] end
+    end
+    let brk = search::match_bracket(d, 400)
+    let mut kids: [node::Node] = []
+    let mut r: int = first
+    while r < last is
+        let hl = syntax::highlight(d.lang, d.lines[r], state)
+        state = hl.state
+        kids.push(editor_line(v, st, d, r, hl, gw, brk, st.caret_on && focus_ed))
+        r += 1
+    end
+    return node::vlist("ed", n + rows - 3, h, first, kids).fw().fh().bgc(st.th.bg)
+end
+
+;; ── elementy wspólne ───────────────────────────────────────
+fn ui_txt(st: ed::St, s: string, color: int) -> node::Node is
+    return node::txt(s).fgc(color).size(12.5).nw()
+end
+
+fn lang_badge(lang: string) -> string is
+    if lang == "h#" is return "H#" end
+    if lang == "hcs" is return "HS" end
+    if lang == "bithk" is return "bit" end
+    if lang == "hl" is return "HL" end
+    if lang == "hlib" is return "lib" end
+    if lang == "markdown" is return "M" end
+    if lang == "json" is return "{}" end
+    if lang == "rust" is return "rs" end
+    if lang == "python" is return "py" end
+    if lang == "c" || lang == "cpp" is return "C" end
+    if lang == "js" is return "JS" end
+    if lang == "shell" is return "sh" end
+    return "txt"
+end
+
+fn badge_color(st: ed::St, lang: string) -> int is
+    if lang == "h#" is return 0x569CD6FF end
+    if lang == "hcs" is return 0xC586C0FF end
+    if lang == "bithk" is return 0xCE9178FF end
+    if lang == "hl" is return 0x4EC9B0FF end
+    if lang == "hlib" is return 0xDCDCAAFF end
+    if lang == "markdown" is return 0x6A9955FF end
+    if lang == "json" is return 0xDCDCAAFF end
+    return st.th.dim
+end
+
+fn file_badge(st: ed::St, name: string) -> node::Node is
+    return lang_chip(st, syntax::detect(name))
+end
+
+fn lang_chip(st: ed::St, lang: string) -> node::Node is
+    return node::txt(lang_badge(lang)).fgc(badge_color(st, lang)).size(10.5).b().nw().wd(20.0)
+end
+
+fn pad_h(n: node::Node, h: f64) -> node::Node is
+    return n.ht(h).aligny(1)
+end
+
+;; ── pasek menu (Kate) ──────────────────────────────────────
+pub fn menu_titles() -> [string] is
+    return ["File", "Edit", "Search", "View", "Tools", "Help"]
+end
+
+pub fn menu_items(i: int) -> [string] is
+    if i == 0 is return ["file.new", "file.open", "file.open_folder", "-", "file.save", "file.save_as", "file.save_all", "-", "file.close", "file.reload", "-", "file.quit"] end
+    if i == 1 is return ["edit.undo", "edit.redo", "-", "edit.cut", "edit.copy", "edit.paste", "-", "edit.select_all", "edit.select_next", "edit.select_line", "-", "edit.comment", "edit.duplicate", "edit.delete_line", "edit.move_up", "edit.move_down", "edit.indent", "edit.outdent"] end
+    if i == 2 is return ["search.find", "search.replace", "search.next", "search.prev", "search.in_files", "-", "go.line", "go.file"] end
+    if i == 3 is return ["view.palette", "-", "view.explorer", "view.hlib", "view.documents", "-", "view.sidebar", "view.panel", "-", "view.zoom_in", "view.zoom_out", "view.zoom_reset", "-", "view.line_numbers", "view.theme"] end
+    if i == 4 is return ["tools.build", "tools.run", "tools.check", "tools.test", "tools.stop", "-", "tools.inspect", "tools.open_bithk", "tools.refresh"] end
+    return ["help.keys", "help.about"]
+end
+
+fn short_title(id: string) -> string is
+    let t = ed::cmd_title(id)
+    let c = t.index_of(": ")
+    if c >= 0 is return t[c + 2..t.len()] end
+    return t
+end
+
+pub fn menu_x(v: Vw, i: int) -> f64 is
+    let titles = menu_titles()
+    let mut x: f64 = 6.0
+    let mut k: int = 0
+    while k < i is
+        x = x + text_prefix_w(v.uprobe, titles[k], titles[k].len()) + 22.0
+        k += 1
+    end
+    return x
+end
+
+fn menu_bar(v: Vw, st: ed::St) -> node::Node is
+    let th = st.th
+    let titles = menu_titles()
+    let mut kids: [node::Node] = [node::hsp(6.0)]
+    let mut i: int = 0
+    while i < titles.len() is
+        let mut t = node::box(ui_txt(st, titles[i], th.fg)).padxy(11.0, 0.0).ht(MENU_H()).aligny(1).klass("mt").press("menu:open:" + to_string(i)).round(3.0)
+        if st.menu == i is t = t.bgc(th.hover) end
+        kids.push(t)
+        i += 1
+    end
+    kids.push(node::spacer())
+    kids.push(ui_txt(st, "LegendaryEdit", th.dim).pad4(0.0, 0.0, 12.0, 0.0))
+    return node::hrow(kids).spacing(0.0).ht(MENU_H()).fw().bgc(th.menu).aligny(1)
+end
+
+fn popup_list(v: Vw, st: ed::St, ids: [string]) -> node::Node is
+    let th = st.th
+    let mut kids: [node::Node] = []
+    for id in ids is
+        if id == "-" is
+            kids.push(node::rect(280.0, 1.0, th.border).pad4(0.0, 0.0, 0.0, 0.0))
+        else
+            let combo = ed::cmd_combo(id)
+            let row = node::hrow([ui_txt(st, short_title(id), th.fg).wd(180.0), node::spacer(), ui_txt(st, combo, th.dim)]).spacing(12.0).padxy(14.0, 0.0).ht(24.0).aligny(1).fw().klass("item").press("cmd:" + id)
+            kids.push(row)
+        end
+    end
+    return node::vcol(kids).spacing(0.0).padxy(0.0, 5.0).bgc(th.menu).border(1.0, th.border).round(5.0).wd(330.0)
+end
+
+fn menu_popup(v: Vw, st: ed::St, i: int) -> node::Node is
+    return popup_list(v, st, menu_items(i))
+end
+
+;; ── pasek aktywności ───────────────────────────────────────
+fn act_btn(st: ed::St, icon_name: string, msg: string, active: bool) -> node::Node is
+    let th = st.th
+    let mut col: int = th.dim
+    if active is col = 0xFFFFFFFF end
+    let ic = node::box(node::ico(icon_name, 22.0, col)).wd(ACT_W()).ht(48.0).alignx(1).aligny(1).klass("act").press(msg)
+    let bar = if active then node::rect(2.0, 48.0, 0xFFFFFFFF) else node::rect(2.0, 48.0, -1) end
+    let mut bar2 = bar
+    if !active is bar2 = node::hsp(2.0) end
+    return node::layers([ic, node::hrow([bar2])]).ht(48.0).wd(ACT_W())
+end
+
+fn activity_bar(st: ed::St) -> node::Node is
+    let th = st.th
+    let sv = st.side_view
+    let on = st.side_on
+    return node::vcol([
+        act_btn(st, "copy", "side:explorer", on && sv == "explorer"),
+        act_btn(st, "search", "side:search", on && sv == "search"),
+        act_btn(st, "layout-grid", "side:docs", on && sv == "docs"),
+        act_btn(st, "cpu", "side:hlib", on && sv == "hlib"),
+        node::box(node::hsp(0.0)).fh().wd(ACT_W()),
+        act_btn(st, "terminal", "cmd:view.panel", st.panel_on),
+        act_btn(st, "settings", "cmd:view.theme", false)
+    ]).spacing(0.0).wd(ACT_W()).fh().bgc(th.act)
+end
+
+;; ── panele boczne ──────────────────────────────────────────
+fn side_title(st: ed::St, t: string) -> node::Node is
+    return node::box(node::txt(t).fgc(st.th.dim).size(11.0).nw()).padxy(14.0, 0.0).ht(32.0).aligny(1).fw()
+end
+
+fn explorer_row(st: ed::St, depth: int, rel: string, isdir: bool) -> node::Node is
+    let th = st.th
+    let name = path::filename(rel)
+    let mut kids: [node::Node] = [node::hsp(to_f(depth) * 12.0 + 8.0)]
+    if isdir is
+        let open = st.open_dirs.contains(rel)
+        kids.push(node::ico(if open then "chevron-down" else "chevron-right" end, 14.0, th.dim))
+        kids.push(node::hsp(4.0))
+        kids.push(node::ico("folder", 14.0, th.dim))
+    else
+        kids.push(node::hsp(18.0))
+        kids.push(file_badge(st, name))
+    end
+    kids.push(node::hsp(4.0))
+    let active = ed::has_doc(st) && ed::cur(st).path != "" && ed::cur(st).path == path::join(st.root, rel)
+    kids.push(ui_txt(st, name, if active then 0xFFFFFFFF else th.fg end))
+    let mut r = node::hrow(kids).spacing(0.0).ht(22.0).fw().aligny(1).klass("hov").press((if isdir then "exd:" else "exf:" end) + rel)
+    if active is r = r.bgc(th.accent) end
+    return r
+end
+
+fn explorer_panel(st: ed::St) -> node::Node is
+    let th = st.th
+    let mut kids: [node::Node] = []
+    if st.root == "" is
+        kids.push(side_title(st, "EXPLORER"))
+        kids.push(node::box(ui_txt(st, "No folder opened", th.dim)).padxy(14.0, 6.0))
+        kids.push(node::box(node::box(ui_txt(st, "Open Folder", 0xFFFFFFFF).b()).padxy(14.0, 6.0).bgc(th.accent).round(3.0).press("welcome:open_folder").klass("stat")).pad4(14.0, 4.0, 14.0, 4.0))
+        return node::vcol(kids).spacing(4.0).fw().fh()
+    end
+    kids.push(side_title(st, "EXPLORER  —  " + str::to_upper(path::filename(st.root))))
+    let mut rows: [node::Node] = []
+    for t in st.tree is
+        let p = str::split(t, "|")
+        rows.push(explorer_row(st, conv::str_to_int(p[0]), p[1], p[2] == "d"))
+    end
+    kids.push(node::scroll("exp", node::vcol(rows).spacing(0.0).fw()).fw().fh())
+    return node::vcol(kids).spacing(0.0).fw().fh()
+end
+
+fn li_field(v: Vw, st: ed::St, li: lineinput::LI, focused: bool, placeholder: string, w: f64, msg: string) -> node::Node is
+    let th = st.th
+    let mut layers: [node::Node] = []
+    if li.t == "" is
+        layers.push(node::txt(placeholder).fgc(th.dim).size(12.5).nw())
+    else
+        if li.has_sel() && focused is
+            let x1 = text_prefix_w(v.uprobe, li.t, utf::chars_before(li.t, li.lo()))
+            let x2 = text_prefix_w(v.uprobe, li.t, utf::chars_before(li.t, li.hi()))
+            layers.push(rect_at(x1, x2 - x1, 18.0, th.sel))
+        end
+        layers.push(node::txt(li.t).fgc(th.fg).size(12.5).nw())
+    end
+    if focused && st.caret_on is
+        let cx = text_prefix_w(v.uprobe, li.t, utf::chars_before(li.t, li.c))
+        layers.push(rect_at(cx, 1.0, 18.0, th.caret))
+    end
+    let inner = node::layers(layers).ht(18.0).fw().clipped()
+    let mut b = node::box(inner).wd(w).padxy(7.0, 4.0).bgc(th.input).round(3.0).press(msg)
+    if focused is b = b.border(1.0, th.accent) else b = b.border(1.0, th.border) end
+    return b
+end
+
+fn toggle_chip(st: ed::St, label: string, on: bool, msg: string) -> node::Node is
+    let th = st.th
+    let mut n = node::box(node::txt(label).fgc(if on then 0xFFFFFFFF else th.dim end).size(11.5).b().nw()).padxy(5.0, 2.0).round(3.0).press(msg).klass("hov")
+    if on is n = n.bgc(th.accent) end
+    return n
+end
+
+fn search_panel(v: Vw, st: ed::St) -> node::Node is
+    let th = st.th
+    let mut kids: [node::Node] = [side_title(st, "SEARCH")]
+    let inrow = node::hrow([
+        li_field(v, st, st.q_search, st.focus == "search", "Search in files (Enter)", st.side_w - 100.0, "focus:search"),
+        toggle_chip(st, "Aa", st.find_cs, "find:case"),
+        toggle_chip(st, "ab", st.find_ww, "find:word")
+    ]).spacing(4.0).padxy(12.0, 2.0)
+    kids.push(inrow)
+    kids.push(node::box(ui_txt(st, to_string(st.results.len()) + " result(s)", th.dim)).padxy(14.0, 6.0))
+    let mut rows: [node::Node] = []
+    let mut i: int = 0
+    while i < st.results.len() && i < 300 is
+        let parts = str::split(st.results[i], ":")
+        let file = parts[0]
+        let line = if parts.len() > 1 then parts[1] else "" end
+        let mut text: string = ""
+        if parts.len() > 2 is
+            let mut k: int = 2
+            while k < parts.len() is
+                if k > 2 is text = text + ":" end
+                text = text + parts[k]
+                k += 1
+            end
+        end
+        rows.push(node::vcol([
+            node::hrow([ui_txt(st, path::filename(file), th.fg).b(), ui_txt(st, ":" + line, th.dim), node::hsp(6.0), ui_txt(st, file, th.dim)]).spacing(0.0),
+            ui_txt(st, text, th.dim)
+        ]).spacing(1.0).padxy(14.0, 4.0).fw().klass("hov").press("res:" + to_string(i)))
+        i += 1
+    end
+    kids.push(node::scroll("res", node::vcol(rows).spacing(0.0).fw()).fw().fh())
+    return node::vcol(kids).spacing(0.0).fw().fh()
+end
+
+fn docs_panel(st: ed::St) -> node::Node is
+    let th = st.th
+    let mut kids: [node::Node] = [side_title(st, "OPEN DOCUMENTS")]
+    let mut i: int = 0
+    while i < st.docs.len() is
+        let d = st.docs[i]
+        let active = i == st.active
+        let mut name = d.name
+        if d.is_dirty() is name = name + "  ●" end
+        let mut r = node::hrow([node::hsp(12.0), lang_chip(st, d.lang), node::hsp(4.0), ui_txt(st, name, if active then 0xFFFFFFFF else th.fg end)]).spacing(0.0).ht(24.0).fw().aligny(1).klass("hov").press("doc:" + to_string(i))
+        if active is r = r.bgc(th.accent) end
+        kids.push(r)
+        i += 1
+    end
+    if st.docs.len() == 0 is kids.push(node::box(ui_txt(st, "No open documents", th.dim)).padxy(14.0, 6.0)) end
+    return node::vcol(kids).spacing(0.0).fw().fh()
+end
+
+fn action_btn(st: ed::St, label: string, icon_name: string, cmd: string) -> node::Node is
+    let th = st.th
+    return node::hrow([node::ico(icon_name, 14.0, th.fg), node::hsp(8.0), ui_txt(st, label, th.fg)]).spacing(0.0).padxy(14.0, 0.0).ht(26.0).fw().aligny(1).klass("hov").press("cmd:" + cmd)
+end
+
+fn hlib_panel(st: ed::St) -> node::Node is
+    let th = st.th
+    let mut kids: [node::Node] = [side_title(st, "BIT / HLIB")]
+    let info = ed::bit_summary(st)
+    if info.len() == 0 is
+        kids.push(node::box(ui_txt(st, "No Bit.hk in this folder", th.dim)).padxy(14.0, 6.0))
+    else
+        kids.push(node::box(node::txt("PROJECT").fgc(th.dim).size(10.5).b()).padxy(14.0, 4.0))
+        for l in info is
+            let p = str::split(l, "|")
+            if p[0] != "dep" is
+                let mut val = p[1]
+                if val.len() > 24 is val = val[0..22] + "…" end
+                kids.push(node::hrow([ui_txt(st, p[0], th.dim).wd(120.0), ui_txt(st, val, th.fg)]).spacing(6.0).padxy(14.0, 1.0))
+            end
+        end
+        kids.push(node::box(node::txt("DEPENDENCIES").fgc(th.dim).size(10.5).b()).padxy(14.0, 6.0))
+        for l in info is
+            let p = str::split(l, "|")
+            if p[0] == "dep" is
+                kids.push(node::hrow([node::ico("download", 13.0, th.dim), ui_txt(st, p[1], th.fg)]).spacing(8.0).padxy(14.0, 2.0))
+            end
+        end
+    end
+    kids.push(node::box(node::txt("TASKS").fgc(th.dim).size(10.5).b()).padxy(14.0, 8.0))
+    kids.push(action_btn(st, "Build   (bit build)", "sliders-horizontal", "tools.build"))
+    kids.push(action_btn(st, "Run   (bit run)", "play", "tools.run"))
+    kids.push(action_btn(st, "Check file   (h# check)", "circle-check", "tools.check"))
+    kids.push(action_btn(st, "Test file   (h# test)", "triangle-alert", "tools.test"))
+    kids.push(action_btn(st, "Open Bit.hk", "file", "tools.open_bithk"))
+    kids.push(node::box(node::txt("HLIB ARCHIVES").fgc(th.dim).size(10.5).b()).padxy(14.0, 8.0))
+    let libs = ed::hlib_files(st)
+    if libs.len() == 0 is kids.push(node::box(ui_txt(st, "none in project", th.dim)).padxy(14.0, 2.0)) end
+    for f in libs is
+        kids.push(node::hrow([node::ico("lock-open", 13.0, th.dim), ui_txt(st, f, th.fg)]).spacing(8.0).padxy(14.0, 0.0).ht(24.0).fw().aligny(1).klass("hov").press("hlib:" + f))
+    end
+    kids.push(action_btn(st, "Inspect .hlib archive...", "search", "tools.inspect"))
+    return node::scroll("hlibside", node::vcol(kids).spacing(0.0).fw()).fw().fh()
+end
+
+fn sidebar(v: Vw, st: ed::St) -> node::Node is
+    let th = st.th
+    let mut body: node::Node = explorer_panel(st)
+    if st.side_view == "search" is body = search_panel(v, st) end
+    if st.side_view == "docs" is body = docs_panel(st) end
+    if st.side_view == "hlib" is body = hlib_panel(st) end
+    return node::box(body).wd(st.side_w).fh().bgc(th.side)
+end
+
+;; ── zakładki + ścieżka ─────────────────────────────────────
+fn tab_node(st: ed::St, i: int) -> node::Node is
+    let th = st.th
+    let d = st.docs[i]
+    let active = i == st.active
+    let mut close: node::Node = node::box(node::ico("x", 12.0, th.dim)).wd(20.0).ht(20.0).alignx(1).aligny(1).klass("close").round(4.0).press("tabx:" + to_string(i))
+    if d.is_dirty() is
+        close = node::box(node::txt("●").fgc(th.fg).size(11.0)).wd(20.0).ht(20.0).alignx(1).aligny(1).klass("close").round(4.0).press("tabx:" + to_string(i))
+    end
+    let name = ui_txt(st, d.name, if active then th.fg else th.dim end)
+    let content = node::hrow([node::hsp(10.0), lang_chip(st, d.lang), node::hsp(4.0), name, node::hsp(8.0), close, node::hsp(6.0)]).spacing(0.0).ht(TAB_H() - 2.0).aligny(1)
+    let bar = node::rect(10.0, 2.0, if active then th.accent else -1 end).fw()
+    let mut bar2 = bar
+    if !active is bar2 = node::vsp(2.0) end
+    let mut t = node::vcol([bar2, content]).spacing(0.0).ht(TAB_H()).press("tab:" + to_string(i)).klass("tab")
+    if active is t = t.bgc(th.tab_on) else t = t.bgc(th.tab_off) end
+    return node::hrow([t, node::rect(1.0, TAB_H(), th.border)]).spacing(0.0)
+end
+
+fn tab_bar(st: ed::St) -> node::Node is
+    let th = st.th
+    let mut kids: [node::Node] = []
+    let mut i: int = 0
+    while i < st.docs.len() is
+        kids.push(tab_node(st, i))
+        i += 1
+    end
+    let strip = node::hrow(kids).spacing(0.0).ht(TAB_H())
+    return node::scroll_x("tabs", strip).fw().ht(TAB_H()).bgc(th.tabs)
+end
+
+fn crumbs(st: ed::St) -> node::Node is
+    let th = st.th
+    let mut kids: [node::Node] = [node::hsp(14.0)]
+    if ed::has_doc(st) is
+        let d = ed::cur(st)
+        let mut p: string = d.name
+        if d.path != "" is
+            p = d.path
+            if st.root != "" && d.path.starts_with(st.root + "/") is p = d.path[st.root.len() + 1..d.path.len()] end
+        end
+        let parts = str::split(p, "/")
+        let mut i: int = 0
+        while i < parts.len() is
+            if i > 0 is kids.push(node::ico("chevron-right", 11.0, th.dim)) end
+            kids.push(ui_txt(st, parts[i], if i == parts.len() - 1 then th.fg else th.dim end))
+            i += 1
+        end
+    end
+    return node::hrow(kids).spacing(4.0).ht(CRUMB_H()).fw().aligny(1).bgc(th.bg)
+end
+
+;; ── znajdź / zamień ────────────────────────────────────────
+fn small_btn(st: ed::St, icon_name: string, msg: string) -> node::Node is
+    return node::box(node::ico(icon_name, 14.0, st.th.fg)).wd(24.0).ht(24.0).alignx(1).aligny(1).round(4.0).klass("hov").press(msg)
+end
+
+fn find_widget(v: Vw, st: ed::St) -> node::Node is
+    let th = st.th
+    let n = ed::find_total(st)
+    let mut info: string = "No results"
+    if st.q_find.t == "" is info = "" elsif n > 0 is info = to_string(n) + " found" end
+    let mut rows: [node::Node] = []
+    rows.push(node::hrow([
+        node::box(node::ico(if st.find_repl then "chevron-down" else "chevron-right" end, 14.0, th.dim)).wd(18.0).ht(24.0).alignx(1).aligny(1).klass("hov").press("find:toggle_repl"),
+        li_field(v, st, st.q_find, st.focus == "find", "Find", 200.0, "focus:find"),
+        ui_txt(st, info, th.dim).wd(66.0),
+        toggle_chip(st, "Aa", st.find_cs, "find:case"),
+        toggle_chip(st, "ab", st.find_ww, "find:word"),
+        small_btn(st, "chevron-up", "find:prev"),
+        small_btn(st, "chevron-down", "find:next"),
+        small_btn(st, "x", "find:close")
+    ]).spacing(3.0).aligny(1))
+    if st.find_repl is
+        rows.push(node::hrow([
+            node::hsp(21.0),
+            li_field(v, st, st.q_repl, st.focus == "replace", "Replace", 200.0, "focus:replace"),
+            node::box(ui_txt(st, "Replace", th.fg)).padxy(8.0, 3.0).round(3.0).bgc(th.hover).press("find:replace"),
+            node::box(ui_txt(st, "All", th.fg)).padxy(8.0, 3.0).round(3.0).bgc(th.hover).press("find:replace_all")
+        ]).spacing(4.0).aligny(1))
+    end
+    return node::vcol(rows).spacing(4.0).pad(6.0).bgc(th.menu).border(1.0, th.border).round(5.0)
+end
+
+;; ── ekran powitalny ────────────────────────────────────────
+fn welcome_row(st: ed::St, label: string, combo: string, msg: string) -> node::Node is
+    let th = st.th
+    return node::hrow([ui_txt(st, label, th.accent).wd(210.0), ui_txt(st, combo, th.dim)]).spacing(10.0).padxy(10.0, 4.0).round(4.0).klass("hov").press(msg)
+end
+
+fn welcome(st: ed::St) -> node::Node is
+    let th = st.th
+    let mut kids: [node::Node] = [
+        node::txt("LegendaryEdit").fgc(th.fg).size(34.0).b(),
+        node::txt("H#  ·  Bit.hk  ·  bit.io gui  ·  hlib API").fgc(th.dim).size(13.0),
+        node::vsp(22.0),
+        welcome_row(st, "Open Folder...", "Ctrl+Shift+O", "welcome:open_folder"),
+        welcome_row(st, "New File", "Ctrl+N", "welcome:new"),
+        welcome_row(st, "Command Palette", "Ctrl+Shift+P", "welcome:palette"),
+        welcome_row(st, "Go to File", "Ctrl+P", "cmd:go.file")
+    ]
+    if st.recent.len() > 0 is
+        kids.push(node::vsp(18.0))
+        kids.push(node::txt("Recent").fgc(th.dim).size(12.0).b())
+        let mut i: int = st.recent.len() - 1
+        let mut n: int = 0
+        while i >= 0 && n < 6 is
+            kids.push(welcome_row(st, path::filename(st.recent[i]), "", "exf:" + st.recent[i]))
+            i -= 1
+            n += 1
+        end
+    end
+    return node::box(node::vcol(kids).spacing(2.0)).fw().fh().alignx(1).aligny(1).bgc(th.bg)
+end
+
+;; ── panel dolny ────────────────────────────────────────────
+fn out_color(st: ed::St, l: string) -> int is
+    let low = str::to_lower(l)
+    if l.contains("✓") || low.contains("no errors") || low.contains("complete") || l.contains("[exit 0]") || low.contains("passed") is return st.th.ok end
+    if low.contains("error") || low.contains("failed") || l.contains("✗") || l.contains("[exit 1") || l.contains("[exit 2") is return st.th.danger end
+    if low.contains("warn") is return st.th.warn end
+    if l.starts_with("$ ") is return st.th.accent end
+    return st.th.fg
+end
+
+fn panel_tab(st: ed::St, label: string, id: string) -> node::Node is
+    let th = st.th
+    let on = st.panel_tab == id
+    return node::box(node::txt(label).fgc(if on then th.fg else th.dim end).size(11.0).b().nw()).padxy(10.0, 0.0).ht(30.0).aligny(1).press("panel:" + id).klass("hov")
+end
+
+fn bottom_panel(st: ed::St) -> node::Node is
+    let th = st.th
+    let mut head: [node::Node] = [panel_tab(st, "OUTPUT", "output"), panel_tab(st, "SEARCH RESULTS", "results"), node::spacer()]
+    if ed::job_running(st) is head.push(node::txt("● " + st.job_title + " running").fgc(th.warn).size(11.5)) end
+    head.push(small_btn(st, "x", "panel:close"))
+    let mut lines: [node::Node] = []
+    if st.panel_tab == "output" is
+        let mut i: int = 0
+        if st.output.len() > 400 is i = st.output.len() - 400 end
+        while i < st.output.len() is
+            lines.push(node::txt(st.output[i]).fgc(out_color(st, st.output[i])).size(12.0).nw())
+            i += 1
+        end
+        if st.output.len() == 0 is lines.push(ui_txt(st, "Run Build / Run / Check from the Tools menu to see output here.", th.dim)) end
+    else
+        let mut i: int = 0
+        while i < st.results.len() && i < 300 is
+            lines.push(node::txt(st.results[i]).fgc(th.fg).size(12.0).nw().padxy(0.0, 1.0).klass("hov").press("res:" + to_string(i)))
+            i += 1
+        end
+    end
+    let body = node::scroll("panel", node::vcol(lines).spacing(0.0).padxy(14.0, 4.0).fw()).fw().fh()
+    return node::vcol([
+        node::rect(10.0, 1.0, th.border).fw(),
+        node::hrow(head).spacing(2.0).ht(30.0).fw().aligny(1).padxy(8.0, 0.0),
+        body
+    ]).spacing(0.0).ht(st.panel_h).fw().bgc(th.bg)
+end
+
+;; ── pasek stanu ────────────────────────────────────────────
+fn stat_item(st: ed::St, s: string, msg: string) -> node::Node is
+    return node::box(node::txt(s).fgc(st.th.status_fg).size(12.0).nw()).padxy(8.0, 0.0).ht(STAT_H()).aligny(1).klass("stat").press(msg)
+end
+
+fn status_bar(st: ed::St) -> node::Node is
+    let th = st.th
+    let mut left: [node::Node] = []
+    let rootname = if st.root == "" then "no folder" else path::filename(st.root) end
+    left.push(stat_item(st, rootname, "side:explorer"))
+    if st.status != "" && st.now < st.status_until is left.push(stat_item(st, st.status, "")) end
+    let mut right: [node::Node] = []
+    if ed::has_doc(st) is
+        let d = ed::cur(st)
+        let mut pos = "Ln " + to_string(d.row + 1) + ", Col " + to_string(utf::visual_col(d.lines[d.row], d.col, d.tab_w) + 1)
+        if d.has_sel() is
+            pos = pos + " (" + to_string(utf::char_count(d.selected_text())) + " selected)"
+        end
+        right.push(stat_item(st, pos, "stat:goto"))
+        right.push(stat_item(st, (if d.soft_tabs then "Spaces: " else "Tab Size: " end) + to_string(d.tab_w), "stat:cmd"))
+        right.push(stat_item(st, "UTF-8", ""))
+        right.push(stat_item(st, d.eol, "stat:cmd"))
+        right.push(stat_item(st, syntax::lang_name(d.lang), "stat:cmd"))
+    end
+    right.push(stat_item(st, st.th.name, "stat:theme"))
+    let mut kids: [node::Node] = left
+    kids.push(node::spacer())
+    for r in right is kids.push(r) end
+    return node::hrow(kids).spacing(0.0).ht(STAT_H()).fw().aligny(1).bgc(th.status)
+end
+
+;; ── paleta poleceń ─────────────────────────────────────────
+fn pal_placeholder(mode: string) -> string is
+    if mode == "commands" is return "Type a command" end
+    if mode == "files" is return "Search files by name" end
+    if mode == "goto" is return "Line number" end
+    if mode == "theme" is return "Select a color theme" end
+    if mode == "folder" is return "Folder path" end
+    if mode == "saveas" is return "Save as (path)" end
+    return "File path"
+end
+
+fn palette(v: Vw, st: ed::St) -> node::Node is
+    let th = st.th
+    let w = 640.0
+    let x = (v.w - w) / 2.0
+    let mut kids: [node::Node] = []
+    kids.push(li_field(v, st, st.pal_in, true, pal_placeholder(st.pal_mode), w - 24.0, ""))
+    let mut i: int = 0
+    while i < st.pal_items.len() && i < 14 is
+        let parts = str::split(st.pal_items[i], "\t")
+        let hint = if parts.len() > 1 then parts[1] else "" end
+        let sel = i == st.pal_sel
+        let mut r = node::hrow([ui_txt(st, parts[0], if sel then 0xFFFFFFFF else th.fg end), node::spacer(), ui_txt(st, hint, if sel then 0xDDDDDDFF else th.dim end)]).spacing(10.0).padxy(10.0, 0.0).ht(26.0).fw().aligny(1).round(3.0).klass("hov").press("pal:pick:" + to_string(i))
+        if sel is r = r.bgc(th.accent) end
+        kids.push(r)
+        i += 1
+    end
+    if st.pal_items.len() == 0 is kids.push(node::box(ui_txt(st, "No matching results", th.dim)).padxy(10.0, 6.0)) end
+    let card = node::vcol(kids).spacing(2.0).pad(10.0).wd(w).bgc(th.menu).border(1.0, th.border).round(7.0)
+    let m = node::modal_at(card, x, 64.0, "pal:dismiss")
+    m.scrim = 0.3
+    return m
+end
+
+;; ── całość ─────────────────────────────────────────────────
+pub fn build(v: Vw, st: ed::St) -> node::Node is
+    let th = st.th
+    let mut main_kids: [node::Node] = [tab_bar(st), crumbs(st)]
+    let mut area: node::Node = welcome(st)
+    if ed::has_doc(st) is
+        area = editor_view(v, st, ed::cur(st), st.focus == "editor" && !st.pal_on)
+    end
+    if st.find_on && ed::has_doc(st) is
+        area = node::layers([area, node::hrow([node::spacer(), find_widget(v, st).pad4(0.0, 0.0, 0.0, 0.0)]).fw().padxy(24.0, 4.0)]).fw().fh()
+    end
+    main_kids.push(area)
+    if st.panel_on is main_kids.push(bottom_panel(st)) end
+    let main_col = node::vcol(main_kids).spacing(0.0).fw().fh()
+    let mut body: [node::Node] = [activity_bar(st)]
+    if st.side_on is
+        body.push(sidebar(v, st))
+        body.push(node::rect(1.0, 10.0, th.border).fh())
+    end
+    body.push(main_col)
+    let page = node::vcol([menu_bar(v, st), node::hrow(body).spacing(0.0).fw().fh(), status_bar(st)]).spacing(0.0).fw().fh().bgc(th.bg)
+    let mut stack: [node::Node] = [page]
+    if st.menu >= 0 is
+        stack.push(node::popup_at(menu_popup(v, st, st.menu), menu_x(v, st.menu), MENU_H(), "menu:dismiss"))
+    end
+    if st.ctx_on is
+        let mut cx = st.ctx_x
+        let mut cy = st.ctx_y
+        let ch = to_f(st.ctx_items.len()) * 24.0 + 14.0
+        if cx > v.w - 340.0 is cx = v.w - 340.0 end
+        if cy > v.h - ch is cy = v.h - ch end
+        stack.push(node::popup_at(popup_list(v, st, st.ctx_items), cx, cy, "ctx:dismiss"))
+    end
+    if st.pal_on is stack.push(palette(v, st)) end
+    return node::layers(stack).fw().fh()
+end
+
+pub fn make_probe(size: f64) -> Element is
+    let t = text("")
+    let p1 = Element_size(t, size)
+    Element_free(t)
+    ;; odstęp liter musi być jawny — domyślna wartość (UNSET) psuje text_prefix_w po app_new
+    let p = Element_letter_spacing(p1, 0.0)
+    Element_free(p1)
+    return p
+end
+
+pub fn new_vw(size: f64) -> Vw is
+    return Vw { probe: make_probe(size), uprobe: make_probe(12.5), w: 1280.0, h: 800.0, scroll_y: 0.0, first: 0, last: 0 }
+end
+
+pub fn set_font(v: Vw, size: f64) is
+    Element_free(v.probe)
+    v.probe = make_probe(size)
+end
