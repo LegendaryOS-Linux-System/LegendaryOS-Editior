@@ -1,0 +1,23 @@
+[package]
+-> name        => legendaryedit
+-> version     => 0.1.0
+-> description => LegendaryEdit - edytor tekstu w H# (VS Code + Kate) na bit.io gui przez hlib API
+-> license     => GPL-3.0
+-> lang        => h#
+
+[edition]
+-> edition => 2026
+
+[layout]
+-> src => src
+
+[dependencies]
+-> gui => newest
+
+[commands]
+-> test
+--> run => ./tests/run_all.sh
+--> description => Uruchom wszystkie testy jednostkowe (h# test)
+-> smoke
+--> run => ./tests/smoke.sh
+--> description => Test dymny edytora w trybie headless (zrzut ekranu)
