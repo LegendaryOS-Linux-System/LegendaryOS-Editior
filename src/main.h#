@@ -1,0 +1,359 @@
+use "hlib -> gui"
+use "std -> env"
+use "std -> fs"
+use "std -> path"
+use "std -> strings" from "str"
+use "std -> conv" from "conv"
+mod utf
+mod doc
+mod edit
+mod syntax
+mod search
+mod skin
+mod lineinput
+mod ed
+mod node
+mod view
+
+;; Wstrzykiwanie zdarzeń (testy headless): LEGENDARY_SCRIPT="key:ArrowDown::0;ptr:300:200;shot:/tmp/x.png;quit"
+fn run_script_step(ga: App, win: int, act: string, out: List_Message, v: view::Vw, st: ed::St) -> bool is
+    let p = str::split(act, ":")
+    let k = p[0]
+    if k == "key" is
+        let name = p[1]
+        let typed = if p.len() > 2 then p[2] else "" end
+        let mods = if p.len() > 3 then p[3] else "0" end
+        App_handle_event(ga, "key\t" + to_string(win) + "\t1\t0\t" + name + "\t" + typed + "\t" + mods, out)
+    elsif k == "text" is
+        let t = p[1]
+        let mut i: int = 0
+        while i < t.len() is
+            let nb = utf::next_boundary(t, i)
+            let ch = t[i..nb]
+            App_handle_event(ga, "key\t" + to_string(win) + "\t1\t0\t" + ch + "\t" + ch + "\t0", out)
+            i = nb
+        end
+    elsif k == "ptr" is
+        let x = p[1]
+        let y = p[2]
+        App_handle_event(ga, "ptr_move\t" + to_string(win) + "\t" + x + "\t" + y, out)
+        App_handle_event(ga, "ptr_down\t" + to_string(win) + "\t0\t" + x + "\t" + y, out)
+    elsif k == "rptr" is
+        App_handle_event(ga, "ptr_move\t" + to_string(win) + "\t" + p[1] + "\t" + p[2], out)
+        App_handle_event(ga, "ptr_down\t" + to_string(win) + "\t2\t" + p[1] + "\t" + p[2], out)
+    elsif k == "up" is
+        App_handle_event(ga, "ptr_up\t" + to_string(win) + "\t0\t" + p[1] + "\t" + p[2], out)
+    elsif k == "move" is
+        App_handle_event(ga, "ptr_move\t" + to_string(win) + "\t" + p[1] + "\t" + p[2], out)
+    elsif k == "wheel" is
+        App_handle_event(ga, "scroll\t" + to_string(win) + "\t0\t" + p[1] + "\t" + p[2] + "\t" + p[3], out)
+    elsif k == "shot" is
+        let r = shot_png(win, p[1])
+        println("shot " + p[1] + " -> " + to_string(r))
+    elsif k == "dbg" is
+        let d = ed::cur(st)
+        println("probe w(3)=" + to_string(text_prefix_w(v.probe, "mod utf", 3)) + " x_of(1,3)=" + to_string(view::x_of(v, st, d, 1, 3)) + " x_of(1,7)=" + to_string(view::x_of(v, st, d, 1, 7)) + " line=" + d.lines[1])
+    elsif k == "quit" is
+        return true
+    end
+    return false
+end
+
+;; x lewej krawędzi komórki kodu wiersza `id` według faktycznego układu gui; -1 gdy brak
+fn code_x0(win: WinState, id: string) -> f64 is
+    let o = find_box(WinState_get_last(win), id)
+    let mut x: f64 = -1.0
+    if Option_Box_is_some(o) is
+        let b = Option_Box_get(o)
+        let kids = Box_get_kids(b)
+        if List_Box_len(kids) >= 2 is x = Box_get_x(List_Box_get(kids, 1)) end
+    end
+    Option_Box_free(o)
+    return x
+end
+
+fn get_scroll(win: WinState, id: string) -> f64 is
+    let d = WinState_get_scroll(win)
+    if Dict_Str_Float_contains(d, id) is return Dict_Str_Float_get(d, id) end
+    return 0.0
+end
+
+fn main() is
+    let st = ed::new_state()
+    let ga = app_new("LegendaryEdit", 1280, 800)
+    let winid = App_get_main(ga)
+    App_set_key_nav(ga, false)
+    let mut tick: int = 80
+    if env::get("LEGENDARY_TICK") != "" is tick = conv::str_to_int(env::get("LEGENDARY_TICK")) end
+    App_set_tick(ga, tick)
+    let wins = App_get_wins(ga)
+    let win = List_WinState_get(wins, 0)
+
+    ;; argumenty: pliki / katalog; bez argumentów — sesja
+    let args = env::args()
+    let mut given: bool = false
+    let mut ai: int = 0
+    for a in args is
+        ai += 1
+        if ai == 1 || a == "" || a.starts_with("-") is continue end
+        if fs::is_dir(a) is
+            ed::open_folder(st, a)
+            given = true
+        elsif fs::exists(a) is
+            ed::open_file(st, a)
+            given = true
+        end
+    end
+    if !given && env::get("LEGENDARY_SCRIPT") == "" is ed::load_session(st) end
+    if env::get("LEGENDARY_THEME") != "" is st.th = skin::by_name(env::get("LEGENDARY_THEME")) end
+
+    let v = view::new_vw(st.font)
+    let mut theme_name: string = ""
+    let mut font_seen: f64 = st.font
+    let mut ui: Element = text("")
+    let mut have_ui: bool = false
+    let mut last_blink: int = ticks_ms()
+    let mut prev_pressed: string = ""
+    let mut press_handled: bool = false
+    let mut prev_active: int = -2
+    let mut prev_w: f64 = 0.0
+    let mut prev_h: f64 = 0.0
+    let mut prev_sy: f64 = -1.0
+    let mut prev_out: int = 0
+    let mut prev_title: string = ""
+    let mut quit_armed: bool = false
+    let script = if env::get("LEGENDARY_SCRIPT") == "" then [] else str::split(env::get("LEGENDARY_SCRIPT"), ";") end
+    let mut sidx: int = 0
+    let mut frames: int = 0
+
+    while App_running(ga) && !st.quit is
+        st.now = ticks_ms()
+        v.w = WinState_get_w(win)
+        v.h = WinState_get_h(win)
+        if theme_name != st.th.name is
+            theme_name = st.th.name
+            App_set_css(ga, skin::css(st.th))
+            st.dirty_ui = true
+        end
+        if font_seen != st.font is
+            font_seen = st.font
+            view::set_font(v, st.font)
+            st.dirty_ui = true
+        end
+        ;; zakładka zmieniona — przywróć przewijanie
+        if st.active != prev_active is
+            if prev_active >= 0 && prev_active < st.docs.len() is
+                st.docs[prev_active].scroll_y = get_scroll(win, "ed")
+            end
+            prev_active = st.active
+            if ed::has_doc(st) is App_scroll_set(ga, winid, "ed", ed::cur(st).scroll_y) end
+            prev_sy = -1.0
+            st.dirty_ui = true
+        end
+        let sy_dict = get_scroll(win, "ed")
+        let mut sy = sy_dict
+        ;; geometria
+        let h = view::lh(st)
+        let gw = if ed::has_doc(st) then view::gutter_w(st, ed::cur(st).lines.len()) else 14.0 end
+        st.vw = v.w - view::editor_left(st) - gw - 16.0
+        let vh = view::editor_h(st, v.h)
+        let mut pr = conv::float_to_int(ffloor(vh / h)) - 1
+        if pr < 1 is pr = 1 end
+        st.page_rows = pr
+        ;; kursor w polu widzenia
+        if st.reveal && ed::has_doc(st) is
+            let d = ed::cur(st)
+            let top = n2f(d.row) * h
+            let mut target = sy
+            if top < sy + h is target = top - h * 2.0 end
+            if top + h > sy + vh - h * 1.5 is target = top + h - vh + h * 3.0 end
+            if target < 0.0 is target = 0.0 end
+            if target != sy is
+                App_scroll_set(ga, winid, "ed", target)
+                sy = target
+            end
+            let cx = view::x_of(v, st, d, d.row, d.col)
+            if cx - st.hx < 24.0 is
+                st.hx = cx - 80.0
+                if st.hx < 0.0 is st.hx = 0.0 end
+            elsif cx - st.hx > st.vw - 40.0 is
+                st.hx = cx - st.vw + 100.0
+            end
+            if cx < st.vw - 40.0 is st.hx = 0.0 end
+            st.reveal = false
+            st.dirty_ui = true
+        end
+        v.scroll_y = sy
+        if sy != prev_sy || v.w != prev_w || v.h != prev_h is
+            st.dirty_ui = true
+            prev_sy = sy
+            prev_w = v.w
+            prev_h = v.h
+        end
+        ;; autoprzewijanie wyjścia
+        if st.output.len() != prev_out is
+            prev_out = st.output.len()
+            App_scroll_to(ga, winid, "panel", 100000000.0)
+        end
+        ;; tytuł okna
+        let title = (if ed::has_doc(st) then ed::cur(st).name + (if ed::cur(st).is_dirty() then " ●" else "" end) + " — " else "" end) + "LegendaryEdit"
+        if title != prev_title is
+            prev_title = title
+            App_set_title(ga, winid, title)
+        end
+        ;; przebuduj widok gdy trzeba
+        if st.dirty_ui || !have_ui is
+            let t0 = ticks_ms()
+            let tree = view::build(v, st)
+            let t1 = ticks_ms()
+            let nu = node::realize(tree)
+            let t2 = ticks_ms()
+            if env::get("LEGENDARY_DEBUG") == "time" is println("build=" + to_string(t1 - t0) + "ms realize=" + to_string(t2 - t1) + "ms sy=" + to_string(sy) + " dict=" + to_string(get_scroll(win, "ed")) + " first=" + to_string(v.first) + " last=" + to_string(v.last)) end
+            if have_ui is Element_free(ui) end
+            ui = nu
+            have_ui = true
+            st.dirty_ui = false
+            App_clear(ga)
+        end
+
+        let f0 = ticks_ms()
+        let ms = App_frame1(ga, ui)
+        if env::get("LEGENDARY_DEBUG") == "time" is println("frame=" + to_string(ticks_ms() - f0) + "ms") end
+        frames += 1
+        if script.len() > 0 && frames > 3 && sidx < script.len() is
+            let tmp = List_Message_new()
+            let stop = run_script_step(ga, winid, script[sidx], tmp, v, st)
+            sidx += 1
+            let tn = List_Message_len(tmp)
+            let mut ti: int = 0
+            while ti < tn is
+                List_Message_push(ms, List_Message_get(tmp, ti))
+                ti += 1
+            end
+            List_Message_free(tmp)
+            if stop is st.quit = true end
+        end
+
+        ;; komunikaty
+        let n = List_Message_len(ms)
+        let mut i: int = 0
+        while i < n is
+            let m = List_Message_get(ms, i)
+            let id = Message_get_id(m)
+            if id == "key" is
+                let mods = Message_get_idx(m)
+                if env::get("LEGENDARY_DEBUG") != "" is println("key name=[" + Message_get_text(m) + "] typed=[" + Message_get_text2(m) + "] mods=" + to_string(mods) + " focus=" + st.focus) end
+                if (mods & 2) != 0 is st.clip = clip_get() end
+                ed::on_key(st, Message_get_text(m), Message_get_text2(m), mods)
+                if st.clip_dirty is
+                    clip_set(st.clip)
+                    st.clip_dirty = false
+                end
+                last_blink = st.now
+            elsif id == "rclick" is
+                let hov = Message_get_text(m)
+                let args = Message_get_args(m)
+                if List_Str_len(args) >= 2 is
+                    let rx = conv::str_to_float(List_Str_get(args, 0))
+                    let ry = conv::str_to_float(List_Str_get(args, 1))
+                    if hov.starts_with("ln:") && ed::has_doc(st) is
+                        let row = conv::str_to_int(hov[3..hov.len()])
+                        let d = ed::cur(st)
+                        if row >= 0 && row < d.lines.len() && !d.has_sel() is
+                            let mut x0 = code_x0(win, hov)
+                            if x0 < 0.0 is x0 = view::editor_left(st) + view::gutter_w(st, d.lines.len()) end
+                            ed::click_at(st, row, view::col_at(v, st, d, row, rx - x0 + st.hx), false)
+                            ed::drag_end(st)
+                        end
+                        ed::open_context(st, "editor", rx, ry)
+                    elsif hov.starts_with("tab:") is
+                        ed::activate(st, conv::str_to_int(hov[4..hov.len()]))
+                        ed::open_context(st, "tab", rx, ry)
+                    elsif hov.starts_with("exf:") || hov.starts_with("exd:") is
+                        ed::open_context(st, "explorer", rx, ry)
+                    end
+                end
+            elsif id.starts_with("ln:") is
+                ;; szybkie kliknięcie (wciśnięcie i puszczenie w jednej klatce): obsłuż po komunikacie activate
+                if !press_handled && ed::has_doc(st) && !st.pal_on && st.menu < 0 && !st.ctx_on is
+                    let row = conv::str_to_int(id[3..id.len()])
+                    let d = ed::cur(st)
+                    if row >= 0 && row < d.lines.len() is
+                        let mut x0 = code_x0(win, id)
+                        if x0 < 0.0 is x0 = view::editor_left(st) + view::gutter_w(st, d.lines.len()) end
+                        ed::click_at(st, row, view::col_at(v, st, d, row, WinState_get_mx(win) - x0 + st.hx), (App_get_mods(ga) & 1) != 0)
+                        ed::drag_end(st)
+                        last_blink = st.now
+                    end
+                end
+            elsif id == "tick" || id == "resize" || id == "close" is
+                ;; nic — samo odświeżenie pętli
+            else
+                ed::on_msg(st, id)
+            end
+            i += 1
+        end
+        List_Message_free(ms)
+
+        ;; mysz w edytorze (klik, przeciąganie, podwójny/potrójny klik)
+        if ed::has_doc(st) && !st.pal_on && st.menu < 0 is
+            let pressed = WinState_get_pressed(win)
+            let d = ed::cur(st)
+            if pressed.starts_with("ln:") && prev_pressed == "" is
+                let row = conv::str_to_int(pressed[3..pressed.len()])
+                if row >= 0 && row < d.lines.len() is
+                    let mut x0 = code_x0(win, pressed)
+                    if x0 < 0.0 is x0 = view::editor_left(st) + view::gutter_w(st, d.lines.len()) end
+                    let col = view::col_at(v, st, d, row, WinState_get_mx(win) - x0 + st.hx)
+                    ed::click_at(st, row, col, (App_get_mods(ga) & 1) != 0)
+                    press_handled = true
+                    last_blink = st.now
+                end
+            elsif pressed.starts_with("ln:") && st.drag is
+                let hov = WinState_get_hover(win)
+                if hov.starts_with("ln:") is
+                    let row = conv::str_to_int(hov[3..hov.len()])
+                    if row >= 0 && row < d.lines.len() is
+                        let mut x0 = code_x0(win, hov)
+                        if x0 < 0.0 is x0 = view::editor_left(st) + view::gutter_w(st, d.lines.len()) end
+                        ed::drag_to(st, row, view::col_at(v, st, d, row, WinState_get_mx(win) - x0 + st.hx))
+                    end
+                end
+            end
+            if pressed == "" is
+                if prev_pressed != "" is ed::drag_end(st) end
+                press_handled = false
+            end
+            prev_pressed = pressed
+        else
+            prev_pressed = ""
+        end
+
+        ;; zadania, miganie kursora, wygasanie komunikatu
+        ed::poll_job(st)
+        if st.now - last_blink >= 530 is
+            last_blink = st.now
+            st.caret_on = !st.caret_on
+            st.dirty_ui = true
+        end
+        if st.status != "" && st.now >= st.status_until is
+            st.status = ""
+            st.dirty_ui = true
+        end
+        if st.quit && ed::any_dirty(st) && !quit_armed && script.len() == 0 is
+            st.quit = false
+            quit_armed = true
+            ed::say(st, "Unsaved changes — press Ctrl+Q again to quit (a recovery copy is kept)")
+        end
+    end
+
+    if script.len() == 0 is ed::save_session(st) end
+    ed::backup_dirty(st)
+    if have_ui is Element_free(ui) end
+    Element_free(v.probe)
+    Element_free(v.uprobe)
+end
+
+fn n2f(n: int) -> f64 is
+    return n + 0.0
+end
