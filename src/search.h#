@@ -1,0 +1,320 @@
+mod utf
+mod doc
+use "std -> strings" from "str"
+use "std -> fs"
+use "std -> path"
+
+fn fold(s: string, cs: bool) -> string is
+    if cs is return s end
+    return str::to_lower(s)
+end
+
+fn word_ok(line: string, at: int, n: int) -> bool is
+    if at > 0 && utf::is_word_b(utf::byte_at(line, at - 1)) is return false end
+    if at + n < line.len() && utf::is_word_b(utf::byte_at(line, at + n)) is return false end
+    return true
+end
+
+;; pierwsze trafienie w linii od kolumny `from` (bajty); -1 gdy brak
+pub fn find_in_line(line: string, needle: string, from: int, cs: bool, ww: bool) -> int is
+    if needle == "" is return -1 end
+    let hay = fold(line, cs)
+    let nd = fold(needle, cs)
+    let mut start: int = from
+    while start <= hay.len() - nd.len() is
+        let rest = hay[start..hay.len()]
+        let k = rest.index_of(nd)
+        if k < 0 is return -1 end
+        let at = start + k
+        if !ww || word_ok(line, at, nd.len()) is return at end
+        start = at + 1
+    end
+    return -1
+end
+
+;; ostatnie trafienie w linii zaczynające się przed kolumną `before`; -1 gdy brak
+pub fn find_last_in_line(line: string, needle: string, before: int, cs: bool, ww: bool) -> int is
+    let mut best: int = -1
+    let mut from: int = 0
+    while true is
+        let k = find_in_line(line, needle, from, cs, ww)
+        if k < 0 || k >= before is break end
+        best = k
+        from = k + 1
+    end
+    return best
+end
+
+;; Szuka od pozycji (row, col) w przód lub w tył z zawinięciem. Zwraca [row, col] lub [-1, -1].
+pub fn find_next(d: doc::Doc, needle: string, row: int, col: int, forward: bool, cs: bool, ww: bool) -> [int] is
+    if needle == "" is return [-1, -1] end
+    let n = d.lines.len()
+    if forward is
+        let mut k: int = 0
+        while k <= n is
+            let r = (row + k) % n
+            let from = if k == 0 then col else 0 end
+            let c = find_in_line(d.lines[r], needle, from, cs, ww)
+            if c >= 0 is
+                if k < n || c < col is return [r, c] end
+            end
+            k += 1
+        end
+    else
+        let mut k: int = 0
+        while k <= n is
+            let r = (row - k + n) % n
+            let mut before: int = d.lines[r].len() + 1
+            if k == 0 is before = col end
+            let c = find_last_in_line(d.lines[r], needle, before, cs, ww)
+            if c >= 0 is
+                if k < n || c >= col is return [r, c] end
+            end
+            k += 1
+        end
+    end
+    return [-1, -1]
+end
+
+pub fn count_matches(d: doc::Doc, needle: string, cs: bool, ww: bool) -> int is
+    if needle == "" is return 0 end
+    let mut total: int = 0
+    for l in d.lines is
+        let mut from: int = 0
+        while true is
+            let c = find_in_line(l, needle, from, cs, ww)
+            if c < 0 is break end
+            total += 1
+            from = c + needle.len()
+        end
+    end
+    return total
+end
+
+;; Zaznacza trafienie (r, c) o długości n
+pub fn select_match(d: doc::Doc, r: int, c: int, n: int) is
+    d.arow = r
+    d.acol = c
+    d.row = r
+    d.col = c + n
+    d.want = utf::visual_col(d.lines[r], d.col, d.tab_w)
+    d.break_group()
+end
+
+;; Zamienia bieżące zaznaczenie jeśli pasuje do needle, i przechodzi do następnego
+pub fn replace_one(d: doc::Doc, needle: string, repl: string, cs: bool, ww: bool) -> bool is
+    if d.has_sel() is
+        let sel = d.selected_text()
+        if fold(sel, cs) == fold(needle, cs) is
+            let s = d.sel_range()
+            d.edit(s[0], s[1], s[2], s[3], repl, "")
+        end
+    end
+    let m = find_next(d, needle, d.row, d.col, true, cs, ww)
+    if m[0] < 0 is return false end
+    select_match(d, m[0], m[1], needle.len())
+    return true
+end
+
+;; Zamienia wszystkie wystąpienia jako jedna operacja cofania. Zwraca liczbę zamian.
+pub fn replace_all(d: doc::Doc, needle: string, repl: string, cs: bool, ww: bool) -> int is
+    if needle == "" is return 0 end
+    let total = count_matches(d, needle, cs, ww)
+    if total == 0 is return 0 end
+    d.break_group()
+    let mut r: int = d.lines.len() - 1
+    while r >= 0 is
+        let line = d.lines[r]
+        ;; zbierz trafienia w linii, potem zamieniaj od końca
+        let mut hits: [int] = []
+        let mut from: int = 0
+        while true is
+            let c = find_in_line(line, needle, from, cs, ww)
+            if c < 0 is break end
+            hits.push(c)
+            from = c + needle.len()
+        end
+        let mut k: int = hits.len() - 1
+        while k >= 0 is
+            d.edit(r, hits[k], r, hits[k] + needle.len(), repl, "replace-all")
+            k -= 1
+        end
+        r -= 1
+    end
+    d.break_group()
+    return total
+end
+
+;; ── dopasowanie rozmyte ────────────────────────────────────
+;; -1 = brak; wyższy wynik = lepsze dopasowanie (kolejne znaki, początek słowa)
+pub fn fuzzy_score(query: string, cand: string) -> int is
+    if query == "" is return 0 end
+    let q = str::to_lower(query)
+    let c = str::to_lower(cand)
+    let mut qi: int = 0
+    let mut score: int = 0
+    let mut streak: int = 0
+    let mut i: int = 0
+    while i < c.len() && qi < q.len() is
+        if c[i..i + 1] == q[qi..qi + 1] is
+            qi += 1
+            streak += 1
+            score += 1 + streak * 2
+            if i == 0 is score += 8 end
+            if i > 0 is
+                let p = c[i - 1..i]
+                if p == "/" || p == " " || p == "_" || p == "-" || p == "." is score += 6 end
+            end
+        else
+            streak = 0
+        end
+        i += 1
+    end
+    if qi < q.len() is return -1 end
+    score -= c.len() / 8
+    return score
+end
+
+;; Sortuje kandydatów po wyniku (malejąco); zwraca tylko dopasowane, max `limit`
+pub fn fuzzy_filter(query: string, items: [string], limit: int) -> [string] is
+    let mut sc: [int] = []
+    let mut it: [string] = []
+    for s in items is
+        let v = fuzzy_score(query, s)
+        if v >= 0 is
+            sc.push(v)
+            it.push(s)
+        end
+    end
+    let mut out: [string] = []
+    let mut taken: [bool] = []
+    for x in it is taken.push(false) end
+    let mut n: int = 0
+    while n < limit && n < it.len() is
+        let mut best: int = -1
+        let mut bi: int = -1
+        let mut k: int = 0
+        while k < it.len() is
+            if !taken[k] && sc[k] > best is
+                best = sc[k]
+                bi = k
+            end
+            k += 1
+        end
+        if bi < 0 is break end
+        taken[bi] = true
+        out.push(it[bi])
+        n += 1
+    end
+    return out
+end
+
+;; ── nawiasy ────────────────────────────────────────────────
+fn bracket_dir(ch: string) -> int is
+    if ch == "(" || ch == "[" || ch == "{" is return 1 end
+    if ch == ")" || ch == "]" || ch == "}" is return -1 end
+    return 0
+end
+
+fn bracket_mate(ch: string) -> string is
+    if ch == "(" is return ")" end
+    if ch == ")" is return "(" end
+    if ch == "[" is return "]" end
+    if ch == "]" is return "[" end
+    if ch == "{" is return "}" end
+    if ch == "}" is return "{" end
+    return ""
+end
+
+;; Zwraca [r1, c1, r2, c2] pary nawiasów przy kursorze lub [-1,-1,-1,-1]
+pub fn match_bracket(d: doc::Doc, max_lines: int) -> [int] is
+    let l = d.lines[d.row]
+    let mut c: int = -1
+    if d.col < l.len() && bracket_dir(l[d.col..d.col + 1]) != 0 is c = d.col
+    elsif d.col > 0 && bracket_dir(l[d.col - 1..d.col]) != 0 is c = d.col - 1
+    end
+    if c < 0 is return [-1, -1, -1, -1] end
+    let ch = l[c..c + 1]
+    let dir = bracket_dir(ch)
+    let mate = bracket_mate(ch)
+    let mut depth: int = 0
+    let mut r: int = d.row
+    let mut k: int = c
+    let mut steps: int = 0
+    while r >= 0 && r < d.lines.len() && steps <= max_lines is
+        let line = d.lines[r]
+        if r != d.row is
+            if dir > 0 is k = 0 else k = line.len() - 1 end
+        end
+        while k >= 0 && k < line.len() is
+            let x = line[k..k + 1]
+            if x == ch is depth += 1 end
+            if x == mate is
+                depth -= 1
+                if depth == 0 is return [d.row, c, r, k] end
+            end
+            k += dir
+        end
+        r += dir
+        steps += 1
+    end
+    return [-1, -1, -1, -1]
+end
+
+;; ── grep w plikach ─────────────────────────────────────────
+fn skip_dir(name: string) -> bool is
+    return name == ".git" || name == "cache" || name == "node_modules" || name == "target" || name == "build" || name == ".bit" || name == "dist"
+end
+
+fn skip_file(name: string) -> bool is
+    let low = str::to_lower(name)
+    let exts = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".zip", ".tar", ".gz", ".zst", ".xz", ".hlib", ".so", ".a", ".o", ".bin", ".pdf", ".ttf", ".otf", ".woff", ".woff2", ".mp3", ".mp4", ".wav", ".bit"]
+    for e in exts is
+        if low.ends_with(e) is return true end
+    end
+    return false
+end
+
+;; Lista plików projektu (ścieżki względne do root), pomija katalogi śmieciowe; max `limit`
+pub fn list_files(root: string, limit: int) -> [string] is
+    let mut out: [string] = []
+    let mut stack: [string] = [""]
+    while stack.len() > 0 && out.len() < limit is
+        let rel = stack.pop()
+        let abs = if rel == "" then root else path::join(root, rel) end
+        let entries = fs::list_dir(abs)
+        for e in entries is
+            let name = path::filename(e)
+            if name == "" is continue end
+            let relp = if rel == "" then name else rel + "/" + name end
+            let full = path::join(root, relp)
+            if fs::is_dir(full) is
+                if !skip_dir(name) is stack.push(relp) end
+            elsif !skip_file(name) is
+                out.push(relp)
+            end
+        end
+    end
+    return out
+end
+
+;; Wyniki w formacie "ścieżka:linia:tekst" (linia numerowana od 1)
+pub fn grep_files(root: string, files: [string], needle: string, cs: bool, ww: bool, limit: int) -> [string] is
+    let mut out: [string] = []
+    if needle == "" is return out end
+    for f in files is
+        if out.len() >= limit is break end
+        let full = path::join(root, f)
+        if fs::size(full) > 1048576 is continue end
+        let text = fs::read(full)
+        let lines = utf::split_lines(text)
+        let mut i: int = 0
+        while i < lines.len() && out.len() < limit is
+            if find_in_line(lines[i], needle, 0, cs, ww) >= 0 is
+                out.push(f + ":" + to_string(i + 1) + ":" + str::trim(lines[i]))
+            end
+            i += 1
+        end
+    end
+    return out
+end
