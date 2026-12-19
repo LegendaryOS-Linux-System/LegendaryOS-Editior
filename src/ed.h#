@@ -1,0 +1,1543 @@
+mod utf
+mod doc
+mod edit
+mod syntax
+mod search
+mod skin
+mod lineinput
+use "std -> strings" from "str"
+use "std -> fs"
+use "std -> path"
+use "std -> process"
+use "std -> env"
+use "std -> conv" from "conv"
+
+pub struct St is
+    pub docs: [doc::Doc]
+    pub active: int
+    pub root: string
+    pub files: [string]
+    pub open_dirs: [string]
+    pub tree: [string]
+    pub side_on: bool
+    pub side_view: string
+    pub side_w: f64
+    pub panel_on: bool
+    pub panel_tab: string
+    pub panel_h: f64
+    pub output: [string]
+    pub results: [string]
+    pub th: skin::Theme
+    pub font: f64
+    pub focus: string
+    pub find_on: bool
+    pub find_repl: bool
+    pub find_cs: bool
+    pub find_ww: bool
+    pub q_find: lineinput::LI
+    pub q_repl: lineinput::LI
+    pub q_search: lineinput::LI
+    pub pal_on: bool
+    pub pal_mode: string
+    pub pal_in: lineinput::LI
+    pub pal_items: [string]
+    pub pal_keys: [string]
+    pub pal_sel: int
+    pub menu: int
+    pub status: string
+    pub status_until: int
+    pub caret_on: bool
+    pub reveal: bool
+    pub dirty_ui: bool
+    pub quit: bool
+    pub job_pid: int
+    pub job_log: string
+    pub job_title: string
+    pub line_numbers: bool
+    pub clip: string
+    pub clip_dirty: bool
+    pub now: int
+    pub page_rows: int
+    pub hx: f64
+    pub vw: f64
+    pub click_ms: int
+    pub click_row: int
+    pub click_n: int
+    pub drag: bool
+    pub recent: [string]
+    pub sel_dir: string
+    pub find_n: int
+    pub find_key: string
+    pub ctx_on: bool
+    pub ctx_x: f64
+    pub ctx_y: f64
+    pub ctx_items: [string]
+    pub pal_pre: string
+end
+
+pub fn new_state() -> St is
+    return St {
+        docs: [], active: -1, root: "", files: [], open_dirs: [], tree: [],
+        side_on: true, side_view: "explorer", side_w: 260.0,
+        panel_on: false, panel_tab: "output", panel_h: 200.0, output: [], results: [],
+        th: skin::dark_plus(), font: 13.0, focus: "editor",
+        find_on: false, find_repl: false, find_cs: false, find_ww: false,
+        q_find: lineinput::li_new(""), q_repl: lineinput::li_new(""), q_search: lineinput::li_new(""),
+        pal_on: false, pal_mode: "commands", pal_in: lineinput::li_new(""), pal_items: [], pal_keys: [], pal_sel: 0,
+        menu: -1, status: "", status_until: 0, caret_on: true, reveal: false, dirty_ui: true, quit: false,
+        job_pid: 0, job_log: "", job_title: "", line_numbers: true, clip: "", clip_dirty: false, now: 0,
+        page_rows: 30, hx: 0.0, vw: 800.0, click_ms: 0, click_row: -1, click_n: 0, drag: false, recent: [], sel_dir: "", find_n: 0, find_key: "", ctx_on: false, ctx_x: 0.0, ctx_y: 0.0, ctx_items: [], pal_pre: ""
+    }
+end
+
+;; ── drobiazgi ──────────────────────────────────────────────
+pub fn say(st: St, msg: string) is
+    st.status = msg
+    st.status_until = st.now + 4500
+    st.dirty_ui = true
+end
+
+pub fn cur(st: St) -> doc::Doc is
+    return st.docs[st.active]
+end
+
+pub fn has_doc(st: St) -> bool is
+    return st.active >= 0 && st.active < st.docs.len()
+end
+
+fn sort_strs(a: [string]) -> [string] is
+    let mut out: [string] = []
+    for x in a is
+        let mut i: int = out.len()
+        out.push(x)
+        while i > 0 && str::to_lower(out[i - 1]) > str::to_lower(x) is
+            out[i] = out[i - 1]
+            i -= 1
+        end
+        out[i] = x
+    end
+    return out
+end
+
+;; ścieżka bezwzględna: "~/x" → $HOME, względna → względem $PWD
+pub fn abs_path(p: string) -> string is
+    if p.starts_with("/") is return path::normalize(p) end
+    if p == "~" is return env::home() end
+    if p.starts_with("~/") is return path::normalize(path::join(env::home(), p[2..p.len()])) end
+    let cwd = env::get("PWD")
+    if cwd == "" is return path::normalize(p) end
+    return path::normalize(path::join(cwd, p))
+end
+
+pub fn base_name(p: string) -> string is
+    return path::filename(p)
+end
+
+;; wykrywa tryb wcięć: tabulatory vs spacje i ich szerokość
+pub fn detect_indent(d: doc::Doc) is
+    let mut tabs: int = 0
+    let mut spaces: int = 0
+    let mut w2: int = 0
+    let mut w4: int = 0
+    let mut w8: int = 0
+    let mut i: int = 0
+    while i < d.lines.len() && i < 300 is
+        let l = d.lines[i]
+        if l.len() > 0 is
+            if l[0..1] == "\t" is tabs += 1
+            elsif l.len() > 1 && l[0..1] == " " is
+                spaces += 1
+                let il = utf::indent_len(l)
+                if il % 8 == 0 is w8 += 1 end
+                if il % 4 == 0 is w4 += 1 end
+                if il % 2 == 0 is w2 += 1 end
+            end
+        end
+        i += 1
+    end
+    if tabs > spaces is
+        d.soft_tabs = false
+    elsif spaces > 0 is
+        d.soft_tabs = true
+        if w4 * 10 >= spaces * 7 is d.tab_w = 4
+        elsif w2 * 10 >= spaces * 7 is d.tab_w = 2
+        end
+    end
+end
+
+pub fn setup_doc(d: doc::Doc, p: string) is
+    d.path = p
+    d.name = base_name(p)
+    d.lang = syntax::detect(p)
+    d.comment = syntax::comment_prefix(d.lang)
+    if d.lang == "shell" && (d.name == "Makefile" || d.name == "makefile") is d.soft_tabs = false end
+    if d.lang == "go" is d.soft_tabs = false end
+    detect_indent(d)
+end
+
+;; ── dokumenty ──────────────────────────────────────────────
+pub fn activate(st: St, i: int) is
+    if i < 0 || i >= st.docs.len() is return end
+    st.active = i
+    st.focus = "editor"
+    st.reveal = true
+    st.hx = 0.0
+    st.dirty_ui = true
+end
+
+pub fn new_file(st: St) is
+    let mut n: int = 1
+    let d = doc::new_doc("Untitled-" + to_string(st.docs.len() + 1))
+    st.docs.push(d)
+    activate(st, st.docs.len() - 1)
+end
+
+pub fn find_open(st: St, p: string) -> int is
+    let mut i: int = 0
+    while i < st.docs.len() is
+        if st.docs[i].path == p is return i end
+        i += 1
+    end
+    return -1
+end
+
+fn tar_zstd_ok() -> bool is
+    return process::which("zstd") != "" && process::which("tar") != ""
+end
+
+;; Otwiera archiwum .hlib jako dokument tylko-do-odczytu z manifestem (zstd + tar)
+pub fn open_hlib(st: St, p: string) is
+    if !tar_zstd_ok() is
+        say(st, "Cannot inspect .hlib: install zstd and tar")
+        return
+    end
+    let manifest = process::shell("zstd -dc '" + p + "' 2>/dev/null | tar -xO manifest.json 2>/dev/null")
+    let listing = process::shell("zstd -dc '" + p + "' 2>/dev/null | tar -t 2>/dev/null")
+    if manifest == "" is
+        say(st, "Not a valid .hlib archive: " + base_name(p))
+        return
+    end
+    let d = doc::doc_from_text(base_name(p) + " (manifest)", manifest)
+    d.path = ""
+    d.lang = "json"
+    d.readonly = true
+    d.preview = true
+    d.tab_w = 2
+    st.docs.push(d)
+    activate(st, st.docs.len() - 1)
+    st.output = utf::split_lines("HLIB archive: " + p + "\n\n" + listing)
+    st.panel_on = true
+    st.panel_tab = "output"
+    say(st, "Opened HLIB manifest: " + base_name(p))
+end
+
+pub fn open_file(st: St, p0: string) -> bool is
+    let p = abs_path(p0)
+    if !fs::exists(p) || fs::is_dir(p) is
+        say(st, "File not found: " + p)
+        return false
+    end
+    let ex = find_open(st, p)
+    if ex >= 0 is
+        activate(st, ex)
+        return true
+    end
+    if p.ends_with(".hlib") is
+        open_hlib(st, p)
+        return true
+    end
+    if fs::size(p) > 8388608 is
+        say(st, "File too large (>8 MB): " + base_name(p))
+        return false
+    end
+    let text = fs::read(p)
+    let d = doc::doc_from_text(base_name(p), text)
+    setup_doc(d, p)
+    ;; zamień pierwszy pusty, nietknięty dokument
+    if st.docs.len() == 1 && st.docs[0].path == "" && !st.docs[0].is_dirty() && st.docs[0].text() == "" is
+        st.docs[0] = d
+        activate(st, 0)
+    else
+        st.docs.push(d)
+        activate(st, st.docs.len() - 1)
+    end
+    if !st.recent.contains(p) is st.recent.push(p) end
+    return true
+end
+
+pub fn save_doc(st: St, i: int) -> bool is
+    if i < 0 || i >= st.docs.len() is return false end
+    let d = st.docs[i]
+    if d.readonly is
+        say(st, "Read-only document")
+        return false
+    end
+    if d.path == "" is return false end
+    let mut text = d.text()
+    if d.eol == "CRLF" is text = str::replace_all(text, "\n", "\r\n") end
+    if !fs::write(d.path, text) is
+        say(st, "Failed to save " + d.path)
+        return false
+    end
+    d.saved_version = d.version
+    d.dirty = false
+    say(st, "Saved " + d.name)
+    return true
+end
+
+pub fn save_as(st: St, p0: string) -> bool is
+    if !has_doc(st) is return false end
+    let d = cur(st)
+    let p = if path::is_absolute(p0) then p0 else path::join(st.root, p0) end
+    d.path = path::normalize(p)
+    d.name = base_name(p)
+    d.lang = syntax::detect(p)
+    d.comment = syntax::comment_prefix(d.lang)
+    d.readonly = false
+    return save_doc(st, st.active)
+end
+
+pub fn save_active(st: St) -> bool is
+    if !has_doc(st) is return false end
+    if cur(st).path == "" is
+        open_palette(st, "saveas")
+        return false
+    end
+    return save_doc(st, st.active)
+end
+
+pub fn close_doc(st: St, i: int) is
+    if i < 0 || i >= st.docs.len() is return end
+    let mut out: [doc::Doc] = []
+    let mut k: int = 0
+    while k < st.docs.len() is
+        if k != i is out.push(st.docs[k]) end
+        k += 1
+    end
+    st.docs = out
+    if st.docs.len() == 0 is
+        st.active = -1
+    else
+        if st.active >= st.docs.len() is st.active = st.docs.len() - 1 end
+        if i < st.active is st.active -= 1 end
+        if st.active < 0 is st.active = 0 end
+    end
+    st.dirty_ui = true
+end
+
+pub fn any_dirty(st: St) -> bool is
+    for d in st.docs is
+        if d.is_dirty() && d.path != "" is return true end
+    end
+    return false
+end
+
+pub fn save_all(st: St) -> int is
+    let mut n: int = 0
+    let mut i: int = 0
+    while i < st.docs.len() is
+        if st.docs[i].is_dirty() && st.docs[i].path != "" && !st.docs[i].readonly is
+            if save_doc(st, i) is n += 1 end
+        end
+        i += 1
+    end
+    return n
+end
+
+;; ── projekt / eksplorator ─────────────────────────────────
+pub fn rebuild_tree(st: St) is
+    st.tree = []
+    if st.root == "" is return end
+    walk_dir(st, "", 0)
+end
+
+fn is_hidden_junk(name: string) -> bool is
+    return name == ".git" || name == "cache" || name == "node_modules" || name == "target" || name == ".bit"
+end
+
+fn walk_dir(st: St, rel: string, depth: int) is
+    let abs = if rel == "" then st.root else path::join(st.root, rel) end
+    let entries = fs::list_dir(abs)
+    let mut dirs: [string] = []
+    let mut files: [string] = []
+    for e in entries is
+        let name = path::filename(e)
+        if name == "" is continue end
+        let full = path::join(abs, name)
+        if fs::is_dir(full) is
+            if !is_hidden_junk(name) is dirs.push(name) end
+        else
+            files.push(name)
+        end
+    end
+    for dn in sort_strs(dirs) is
+        let r = if rel == "" then dn else rel + "/" + dn end
+        st.tree.push(to_string(depth) + "|" + r + "|d")
+        if st.open_dirs.contains(r) is walk_dir(st, r, depth + 1) end
+    end
+    for fnm in sort_strs(files) is
+        let r = if rel == "" then fnm else rel + "/" + fnm end
+        st.tree.push(to_string(depth) + "|" + r + "|f")
+    end
+end
+
+pub fn toggle_dir(st: St, rel: string) is
+    if st.open_dirs.contains(rel) is
+        let mut out: [string] = []
+        for x in st.open_dirs is
+            if x != rel is out.push(x) end
+        end
+        st.open_dirs = out
+    else
+        st.open_dirs.push(rel)
+    end
+    rebuild_tree(st)
+    st.dirty_ui = true
+end
+
+pub fn open_folder(st: St, p0: string) -> bool is
+    let p = abs_path(p0)
+    if !fs::is_dir(p) is
+        say(st, "Not a folder: " + p)
+        return false
+    end
+    st.root = p
+    st.open_dirs = []
+    st.files = search::list_files(p, 6000)
+    rebuild_tree(st)
+    st.side_on = true
+    st.side_view = "explorer"
+    say(st, "Opened folder " + base_name(p))
+    return true
+end
+
+pub fn refresh_project(st: St) is
+    if st.root == "" is return end
+    st.files = search::list_files(st.root, 6000)
+    rebuild_tree(st)
+    st.dirty_ui = true
+end
+
+;; ── tabela poleceń: "id|Tytuł|Skrót" ───────────────────────
+pub fn commands() -> [string] is
+    return [
+        "file.new|File: New File|Ctrl+N",
+        "file.open|File: Open File...|Ctrl+O",
+        "file.open_folder|File: Open Folder...|Ctrl+Shift+O",
+        "file.save|File: Save|Ctrl+S",
+        "file.save_as|File: Save As...|Ctrl+Shift+S",
+        "file.save_all|File: Save All|",
+        "file.close|File: Close Editor|Ctrl+W",
+        "file.close_others|File: Close Other Editors|",
+        "file.reload|File: Reload from Disk|",
+        "file.quit|File: Quit|Ctrl+Q",
+        "edit.undo|Edit: Undo|Ctrl+Z",
+        "edit.redo|Edit: Redo|Ctrl+Y",
+        "edit.cut|Edit: Cut|Ctrl+X",
+        "edit.copy|Edit: Copy|Ctrl+C",
+        "edit.paste|Edit: Paste|Ctrl+V",
+        "edit.select_all|Edit: Select All|Ctrl+A",
+        "edit.select_line|Edit: Select Line|Ctrl+L",
+        "edit.select_next|Edit: Select Next Occurrence|Ctrl+D",
+        "edit.duplicate|Edit: Duplicate Line|Ctrl+Shift+D",
+        "edit.delete_line|Edit: Delete Line|Ctrl+Shift+K",
+        "edit.move_up|Edit: Move Line Up|Alt+ArrowUp",
+        "edit.move_down|Edit: Move Line Down|Alt+ArrowDown",
+        "edit.comment|Edit: Toggle Line Comment|Ctrl+/",
+        "edit.indent|Edit: Indent Lines|Ctrl+]",
+        "edit.outdent|Edit: Outdent Lines|Ctrl+[",
+        "edit.line_below|Edit: Insert Line Below|Ctrl+Enter",
+        "edit.line_above|Edit: Insert Line Above|Ctrl+Shift+Enter",
+        "search.find|Find: Find...|Ctrl+F",
+        "search.replace|Find: Replace...|Ctrl+H",
+        "search.next|Find: Find Next|F3",
+        "search.prev|Find: Find Previous|Shift+F3",
+        "search.in_files|Find: Search in Files|Ctrl+Shift+F",
+        "go.line|Go: Go to Line...|Ctrl+G",
+        "go.file|Go: Go to File...|Ctrl+P",
+        "go.next_tab|Go: Next Editor|Ctrl+PageDown",
+        "go.prev_tab|Go: Previous Editor|Ctrl+PageUp",
+        "go.start|Go: Start of File|Ctrl+Home",
+        "go.end|Go: End of File|Ctrl+End",
+        "view.palette|View: Command Palette...|Ctrl+Shift+P",
+        "view.sidebar|View: Toggle Side Bar|Ctrl+B",
+        "view.panel|View: Toggle Panel|Ctrl+J",
+        "view.explorer|View: Show Explorer|Ctrl+Shift+E",
+        "view.hlib|View: Show Bit / HLIB|Ctrl+Shift+H",
+        "view.documents|View: Show Open Documents|",
+        "view.zoom_in|View: Zoom In|Ctrl+=",
+        "view.zoom_out|View: Zoom Out|Ctrl+-",
+        "view.zoom_reset|View: Reset Zoom|Ctrl+0",
+        "view.line_numbers|View: Toggle Line Numbers|",
+        "view.theme|Preferences: Color Theme...|",
+        "view.indent_spaces|Indentation: Use Spaces|",
+        "view.indent_tabs|Indentation: Use Tabs|",
+        "view.indent_2|Indentation: Tab Size 2|",
+        "view.indent_4|Indentation: Tab Size 4|",
+        "view.indent_8|Indentation: Tab Size 8|",
+        "view.eol_lf|End of Line: LF|",
+        "view.eol_crlf|End of Line: CRLF|",
+        "tools.build|Tools: Build Project (bit build)|Ctrl+Shift+B",
+        "tools.run|Tools: Run Project (bit run)|F5",
+        "tools.check|Tools: Check File (h# check)|F6",
+        "tools.test|Tools: Test File (h# test)|F7",
+        "tools.stop|Tools: Stop Running Task|Shift+F5",
+        "tools.inspect|HLIB: Inspect .hlib Archive...|",
+        "tools.refresh|Explorer: Refresh|",
+        "tools.open_bithk|Bit: Open Bit.hk|",
+        "help.about|Help: About LegendaryEdit|",
+        "help.keys|Help: Keyboard Shortcuts|"
+    ]
+end
+
+pub fn cmd_title(id: string) -> string is
+    for c in commands() is
+        let p = str::split(c, "|")
+        if p[0] == id is return p[1] end
+    end
+    return id
+end
+
+pub fn cmd_combo(id: string) -> string is
+    for c in commands() is
+        let p = str::split(c, "|")
+        if p[0] == id is
+            if p.len() > 2 is return p[2] end
+            return ""
+        end
+    end
+    return ""
+end
+
+;; ── klawisze ───────────────────────────────────────────────
+pub fn norm_key(key: string, typed: string) -> string is
+    if key.len() == 1 is
+        let b = utf::byte_at(key, 0)
+        if b >= 65 && b <= 90 is return str::to_lower(key) end
+        if b >= 1 && b <= 26 is return conv_chr(b + 96) end
+        if b == 31 is return "/" end
+        if b == 29 is return "]" end
+        if b == 27 is return "Escape" end
+        return key
+    end
+    return key
+end
+
+fn conv_chr(n: int) -> string is
+    let letters = "abcdefghijklmnopqrstuvwxyz"
+    let i = n - 97
+    if i < 0 || i > 25 is return "" end
+    return letters[i..i + 1]
+end
+
+pub fn make_combo(k: string, ctrl: bool, shift: bool, alt: bool) -> string is
+    let mut s: string = ""
+    if ctrl is s = s + "Ctrl+" end
+    if shift is s = s + "Shift+" end
+    if alt is s = s + "Alt+" end
+    let mut kk: string = k
+    if k.len() == 1 && utf::byte_at(k, 0) >= 97 && utf::byte_at(k, 0) <= 122 is kk = str::to_upper(k) end
+    if k == "+" is kk = "=" end
+    if k == "_" is kk = "-" end
+    if k == "?" is kk = "/" end
+    if k == "}" is kk = "]" end
+    if k == "{" is kk = "[" end
+    return s + kk
+end
+
+pub fn shortcut_cmd(combo: string) -> string is
+    for c in commands() is
+        let p = str::split(c, "|")
+        if p.len() > 2 && p[2] == combo is return p[0] end
+    end
+    ;; aliasy
+    if combo == "Ctrl+Shift+Z" is return "edit.redo" end
+    if combo == "Ctrl+Shift+=" is return "view.zoom_in" end
+    if combo == "Ctrl+Shift+Tab" is return "go.prev_tab" end
+    if combo == "Ctrl+Tab" is return "go.next_tab" end
+    return ""
+end
+
+;; ── paleta ─────────────────────────────────────────────────
+pub fn open_palette(st: St, mode: string) is
+    st.pal_on = true
+    st.pal_mode = mode
+    st.pal_in = lineinput::li_new("")
+    if mode == "open" || mode == "saveas" || mode == "folder" is
+        if has_doc(st) && cur(st).path != "" && mode != "folder" is
+            st.pal_in.set(path::parent(abs_path(cur(st).path)) + "/")
+        elsif st.root != "" is
+            st.pal_in.set(st.root + "/")
+        else
+            st.pal_in.set(env::home() + "/")
+        end
+    end
+    st.pal_sel = 0
+    st.pal_pre = if mode == "open" || mode == "saveas" || mode == "folder" then st.pal_in.t else "" end
+    st.focus = "palette"
+    st.menu = -1
+    pal_refresh(st)
+    st.dirty_ui = true
+end
+
+pub fn close_palette(st: St) is
+    st.pal_on = false
+    st.focus = "editor"
+    st.dirty_ui = true
+end
+
+pub fn pal_refresh(st: St) is
+    let q = st.pal_in.t
+    st.pal_items = []
+    st.pal_keys = []
+    let mode = st.pal_mode
+    if mode == "commands" is
+        let mut titles: [string] = []
+        let mut ids: [string] = []
+        for c in commands() is
+            let p = str::split(c, "|")
+            titles.push(p[1])
+            ids.push(p[0])
+        end
+        let hits = search::fuzzy_filter(q, titles, 40)
+        for h in hits is
+            let mut i: int = 0
+            while i < titles.len() is
+                if titles[i] == h is
+                    let combo = cmd_combo(ids[i])
+                    st.pal_items.push(h + "\t" + combo)
+                    st.pal_keys.push(ids[i])
+                    break
+                end
+                i += 1
+            end
+        end
+    elsif mode == "files" is
+        let hits = search::fuzzy_filter(q, st.files, 40)
+        for h in hits is
+            st.pal_items.push(base_name(h) + "\t" + h)
+            st.pal_keys.push(h)
+        end
+        if st.files.len() == 0 is
+            for r in st.recent is
+                st.pal_items.push(base_name(r) + "\t" + r)
+                st.pal_keys.push(r)
+            end
+        end
+    elsif mode == "goto" is
+        let n = if has_doc(st) then cur(st).lines.len() else 0 end
+        st.pal_items.push("Go to line " + q + "   (1 - " + to_string(n) + ")")
+        st.pal_keys.push(q)
+    elsif mode == "theme" is
+        for n in skin::theme_names() is
+            if q == "" || search::fuzzy_score(q, n) >= 0 is
+                st.pal_items.push(n + "\t" + (if n == st.th.name then "current" else "" end))
+                st.pal_keys.push(n)
+            end
+        end
+    else
+        ;; open / saveas / folder — uzupełnianie ścieżek
+        let verb = if mode == "open" then "Open" elsif mode == "saveas" then "Save as" else "Open folder" end
+        st.pal_items.push(verb + ": " + q + "\tEnter")
+        st.pal_keys.push(q)
+        let mut dir: string = q
+        let mut prefix: string = ""
+        let slash = last_slash(q)
+        if slash >= 0 is
+            dir = q[0..slash + 1]
+            prefix = q[slash + 1..q.len()]
+        end
+        if dir != "" && fs::is_dir(dir) is
+            let names = sort_strs(fs::list_dir(dir))
+            let mut n: int = 0
+            for e in names is
+                let nm = path::filename(e)
+                if nm == "" || (prefix == "" && nm.starts_with(".")) is continue end
+                if prefix == "" || str::to_lower(nm).starts_with(str::to_lower(prefix)) is
+                    let full = dir + nm
+                    let isd = fs::is_dir(full)
+                    if mode == "folder" && !isd is continue end
+                    st.pal_items.push(nm + (if isd then "/" else "" end) + "\t")
+                    st.pal_keys.push(full + (if isd then "/" else "" end))
+                    n += 1
+                    if n >= 14 is break end
+                end
+            end
+        end
+    end
+    if st.pal_sel >= st.pal_items.len() is st.pal_sel = 0 end
+end
+
+fn last_slash(s: string) -> int is
+    let mut i: int = s.len() - 1
+    while i >= 0 is
+        if s[i..i + 1] == "/" is return i end
+        i -= 1
+    end
+    return -1
+end
+
+pub fn goto_line(st: St, n: int) is
+    if !has_doc(st) is return end
+    let d = cur(st)
+    let mut r = n - 1
+    if r < 0 is r = 0 end
+    if r > d.lines.len() - 1 is r = d.lines.len() - 1 end
+    edit::set_caret(d, r, 0, false)
+    st.reveal = true
+end
+
+pub fn open_at(st: St, rel: string, line: int) is
+    let p = if path::is_absolute(rel) then rel else path::join(st.root, rel) end
+    if open_file(st, p) is goto_line(st, line) end
+end
+
+pub fn pal_accept(st: St) is
+    let mode = st.pal_mode
+    let q = st.pal_in.t
+    let has_item = st.pal_sel >= 0 && st.pal_sel < st.pal_keys.len()
+    let key = if has_item then st.pal_keys[st.pal_sel] else q end
+    if mode == "open" || mode == "saveas" || mode == "folder" is
+        ;; katalog z uzupełnienia: wejdź do niego zamiast akceptować
+        if has_item && st.pal_sel > 0 && key.ends_with("/") && mode != "folder" is
+            st.pal_in.set(key)
+            st.pal_sel = 0
+            pal_refresh(st)
+            return
+        end
+        let target = if st.pal_sel > 0 && has_item then key else q end
+        close_palette(st)
+        if mode == "open" is
+            if fs::is_dir(target) is open_folder(st, target) else open_file(st, target) end
+        elsif mode == "saveas" is
+            save_as(st, target)
+        else
+            open_folder(st, target)
+        end
+        return
+    end
+    if !has_item is
+        close_palette(st)
+        return
+    end
+    close_palette(st)
+    if mode == "commands" is
+        run_command(st, key)
+    elsif mode == "files" is
+        open_at(st, key, 1)
+    elsif mode == "goto" is
+        if str::is_numeric(str::trim(key)) is goto_line(st, conv::str_to_int(str::trim(key))) end
+    elsif mode == "theme" is
+        st.th = skin::by_name(key)
+        say(st, "Theme: " + key)
+    end
+end
+
+pub fn pal_key(st: St, k: string, typed: string, ctrl: bool, shift: bool) is
+    if k == "Escape" is
+        close_palette(st)
+        return
+    end
+    if k == "ArrowDown" is
+        if st.pal_items.len() > 0 is st.pal_sel = (st.pal_sel + 1) % st.pal_items.len() end
+        return
+    end
+    if k == "ArrowUp" is
+        if st.pal_items.len() > 0 is st.pal_sel = (st.pal_sel - 1 + st.pal_items.len()) % st.pal_items.len() end
+        return
+    end
+    if k == "PageDown" is
+        st.pal_sel = st.pal_sel + 8
+        if st.pal_sel >= st.pal_items.len() is st.pal_sel = st.pal_items.len() - 1 end
+        if st.pal_sel < 0 is st.pal_sel = 0 end
+        return
+    end
+    if k == "PageUp" is
+        st.pal_sel = st.pal_sel - 8
+        if st.pal_sel < 0 is st.pal_sel = 0 end
+        return
+    end
+    if k == "Enter" is
+        pal_accept(st)
+        return
+    end
+    if k == "Tab" && (st.pal_mode == "open" || st.pal_mode == "saveas" || st.pal_mode == "folder") is
+        if st.pal_keys.len() > 1 is
+            let t = st.pal_keys[if st.pal_sel > 0 then st.pal_sel else 1 end]
+            st.pal_in.set(t)
+            st.pal_sel = 0
+            pal_refresh(st)
+        end
+        return
+    end
+    if st.pal_pre != "" && st.pal_in.t == st.pal_pre && (typed.starts_with("/") || typed.starts_with("~")) is
+        st.pal_in.set("")
+    end
+    if lineinput::li_key(st.pal_in, k, typed, ctrl, shift) is
+        st.pal_pre = ""
+        st.pal_sel = 0
+        pal_refresh(st)
+    end
+end
+
+;; ── znajdź / zamień ────────────────────────────────────────
+pub fn open_find(st: St, repl: bool) is
+    st.find_on = true
+    st.find_repl = repl
+    st.focus = "find"
+    if has_doc(st) is
+        let d = cur(st)
+        if d.has_sel() && d.row == d.arow is
+            st.q_find.set(d.selected_text())
+        end
+    end
+    st.q_find.select_all()
+    st.dirty_ui = true
+end
+
+pub fn close_find(st: St) is
+    st.find_on = false
+    st.focus = "editor"
+    st.dirty_ui = true
+end
+
+pub fn find_total(st: St) -> int is
+    if !has_doc(st) || st.q_find.t == "" is return 0 end
+    let d = cur(st)
+    let key = to_string(d.version) + "|" + to_string(st.active) + "|" + st.q_find.t + "|" + to_string(st.find_cs) + to_string(st.find_ww)
+    if key != st.find_key is
+        st.find_key = key
+        st.find_n = search::count_matches(d, st.q_find.t, st.find_cs, st.find_ww)
+    end
+    return st.find_n
+end
+
+pub fn find_step(st: St, forward: bool) -> bool is
+    if !has_doc(st) || st.q_find.t == "" is return false end
+    let d = cur(st)
+    let s = d.sel_range()
+    let mut r: int = d.row
+    let mut c: int = d.col
+    if d.has_sel() is
+        if forward is
+            r = s[2]
+            c = s[3]
+        else
+            r = s[0]
+            c = s[1]
+        end
+    end
+    let m = search::find_next(d, st.q_find.t, r, c, forward, st.find_cs, st.find_ww)
+    if m[0] < 0 is
+        say(st, "No results for '" + st.q_find.t + "'")
+        return false
+    end
+    search::select_match(d, m[0], m[1], st.q_find.t.len())
+    st.reveal = true
+    return true
+end
+
+fn find_incremental(st: St) is
+    if !has_doc(st) || st.q_find.t == "" is return end
+    let d = cur(st)
+    let s = d.sel_range()
+    let m = search::find_next(d, st.q_find.t, s[0], s[1], true, st.find_cs, st.find_ww)
+    if m[0] >= 0 is
+        search::select_match(d, m[0], m[1], st.q_find.t.len())
+        st.reveal = true
+    end
+end
+
+pub fn do_replace_one(st: St) is
+    if !has_doc(st) is return end
+    search::replace_one(cur(st), st.q_find.t, st.q_repl.t, st.find_cs, st.find_ww)
+    st.reveal = true
+end
+
+pub fn do_replace_all(st: St) is
+    if !has_doc(st) is return end
+    let n = search::replace_all(cur(st), st.q_find.t, st.q_repl.t, st.find_cs, st.find_ww)
+    say(st, to_string(n) + " occurrence(s) replaced")
+end
+
+pub fn run_search(st: St) is
+    st.results = []
+    if st.root == "" is
+        say(st, "Open a folder first")
+        return
+    end
+    if st.q_search.t == "" is return end
+    st.results = search::grep_files(st.root, st.files, st.q_search.t, st.find_cs, st.find_ww, 500)
+    say(st, to_string(st.results.len()) + " result(s)")
+end
+
+fn select_next_occurrence(st: St) is
+    if !has_doc(st) is return end
+    let d = cur(st)
+    if !d.has_sel() is
+        edit::select_word_at(d, d.row, d.col)
+        return
+    end
+    let needle = d.selected_text()
+    let s = d.sel_range()
+    let m = search::find_next(d, needle, s[2], s[3], true, true, false)
+    if m[0] >= 0 is
+        search::select_match(d, m[0], m[1], needle.len())
+        st.reveal = true
+    end
+end
+
+;; ── zadania w tle (bit / h#) ───────────────────────────────
+fn job_paths() -> [string] is
+    let t = env::temp_dir()
+    return [path::join(t, "legendaryedit-job.sh"), path::join(t, "legendaryedit-job.log")]
+end
+
+pub fn job_running(st: St) -> bool is
+    return st.job_pid > 0
+end
+
+pub fn run_job(st: St, title: string, cmd: string, dir: string) is
+    if job_running(st) is
+        say(st, "A task is already running (Shift+F5 to stop)")
+        return
+    end
+    save_all(st)
+    let jp = job_paths()
+    fs::write(jp[0], "cd '" + dir + "' || exit 1\n" + cmd + "\necho\necho \"[exit $?]\"\n")
+    fs::write(jp[1], "")
+    st.job_log = jp[1]
+    st.job_title = title
+    st.output = ["$ " + cmd, ""]
+    st.panel_on = true
+    st.panel_tab = "output"
+    st.job_pid = process::spawn("sh '" + jp[0] + "' > '" + jp[1] + "' 2>&1")
+    if st.job_pid <= 0 is st.job_pid = 0 end
+    say(st, title + " started")
+end
+
+pub fn poll_job(st: St) is
+    if st.job_pid <= 0 is return end
+    let text = fs::read(st.job_log)
+    let mut lines = utf::split_lines(text)
+    let mut out: [string] = []
+    let first = if st.output.len() > 0 then st.output[0] else "" end
+    out.push(first)
+    out.push("")
+    let mut start: int = 0
+    if lines.len() > 2000 is start = lines.len() - 2000 end
+    let mut i: int = start
+    while i < lines.len() is
+        out.push(lines[i])
+        i += 1
+    end
+    if out.len() != st.output.len() is st.dirty_ui = true end
+    st.output = out
+    if text.contains("[exit ") is
+        st.job_pid = 0
+        say(st, st.job_title + " finished")
+        st.dirty_ui = true
+        if text.contains("[exit 0]") is refresh_project(st) end
+    end
+end
+
+pub fn stop_job(st: St) is
+    if st.job_pid > 0 is
+        process::kill(st.job_pid)
+        st.job_pid = 0
+        st.output.push("[stopped]")
+        say(st, "Task stopped")
+    end
+end
+
+pub fn project_dir(st: St) -> string is
+    if st.root != "" is return st.root end
+    if has_doc(st) && cur(st).path != "" is return path::parent(cur(st).path) end
+    return env::home()
+end
+
+fn has_bit_project(st: St) -> bool is
+    return st.root != "" && fs::exists(path::join(st.root, "Bit.hk"))
+end
+
+;; Podsumowanie Bit.hk: linie "klucz|wartość"
+pub fn bit_summary(st: St) -> [string] is
+    let mut out: [string] = []
+    if !has_bit_project(st) is return out end
+    let lines = fs::read_lines(path::join(st.root, "Bit.hk"))
+    let mut section: string = ""
+    for l in lines is
+        let t = str::trim(l)
+        if t == "" || t.starts_with("!") is continue end
+        if t.starts_with("[") is
+            section = t
+            continue
+        end
+        if t.starts_with("-> ") is
+            let body = t[3..t.len()]
+            let eq = body.index_of("=>")
+            if section == "[dependencies]" is
+                if eq >= 0 is out.push("dep|" + str::trim(body[0..eq]) + " " + str::trim(body[eq + 2..body.len()])) else out.push("dep|" + str::trim(body)) end
+            elsif eq >= 0 is
+                out.push(section[1..section.len() - 1] + "." + str::trim(body[0..eq]) + "|" + str::trim(body[eq + 2..body.len()]))
+            end
+        end
+    end
+    return out
+end
+
+pub fn hlib_files(st: St) -> [string] is
+    let mut out: [string] = []
+    if st.root == "" is return out end
+    for f in st.files is
+        if f.ends_with(".hlib") is out.push(f) end
+    end
+    return out
+end
+
+;; ── wykonywanie poleceń ────────────────────────────────────
+fn zoom(st: St, delta: f64) is
+    st.font = st.font + delta
+    if st.font < 9.0 is st.font = 9.0 end
+    if st.font > 32.0 is st.font = 32.0 end
+    st.dirty_ui = true
+end
+
+pub fn run_command(st: St, id: string) is
+    st.menu = -1
+    st.ctx_on = false
+    st.dirty_ui = true
+    if id == "file.new" is
+        new_file(st)
+    elsif id == "file.open" is open_palette(st, "open")
+    elsif id == "file.open_folder" is open_palette(st, "folder")
+    elsif id == "file.save" is save_active(st)
+    elsif id == "file.save_as" is
+        if has_doc(st) is open_palette(st, "saveas") end
+    elsif id == "file.save_all" is
+        say(st, to_string(save_all(st)) + " file(s) saved")
+    elsif id == "file.close" is close_doc(st, st.active)
+    elsif id == "file.close_others" is
+        if has_doc(st) is
+            let keep = cur(st)
+            st.docs = [keep]
+            st.active = 0
+        end
+    elsif id == "file.reload" is
+        if has_doc(st) && cur(st).path != "" is
+            let p = cur(st).path
+            let i = st.active
+            close_doc(st, i)
+            open_file(st, p)
+        end
+    elsif id == "file.quit" is st.quit = true
+    elsif id == "edit.undo" is
+        if has_doc(st) is
+            cur(st).undo_step()
+            st.reveal = true
+        end
+    elsif id == "edit.redo" is
+        if has_doc(st) is
+            cur(st).redo_step()
+            st.reveal = true
+        end
+    elsif id == "edit.cut" is
+        if has_doc(st) is
+            st.clip = edit::cut_text(cur(st))
+            st.clip_dirty = true
+            st.reveal = true
+        end
+    elsif id == "edit.copy" is
+        if has_doc(st) is
+            st.clip = edit::copy_text(cur(st))
+            st.clip_dirty = true
+        end
+    elsif id == "edit.paste" is
+        if has_doc(st) is
+            edit::paste_text(cur(st), st.clip)
+            st.reveal = true
+        end
+    elsif id == "edit.select_all" is
+        if has_doc(st) is edit::select_all(cur(st)) end
+    elsif id == "edit.select_line" is
+        if has_doc(st) is edit::select_line(cur(st)) end
+    elsif id == "edit.select_next" is select_next_occurrence(st)
+    elsif id == "edit.duplicate" is
+        if has_doc(st) is
+            edit::duplicate_line(cur(st))
+            st.reveal = true
+        end
+    elsif id == "edit.delete_line" is
+        if has_doc(st) is
+            edit::delete_line(cur(st))
+            st.reveal = true
+        end
+    elsif id == "edit.move_up" is
+        if has_doc(st) is
+            edit::move_lines(cur(st), -1)
+            st.reveal = true
+        end
+    elsif id == "edit.move_down" is
+        if has_doc(st) is
+            edit::move_lines(cur(st), 1)
+            st.reveal = true
+        end
+    elsif id == "edit.comment" is
+        if has_doc(st) is edit::toggle_comment(cur(st)) end
+    elsif id == "edit.indent" is
+        if has_doc(st) is edit::indent_lines(cur(st)) end
+    elsif id == "edit.outdent" is
+        if has_doc(st) is edit::outdent_lines(cur(st)) end
+    elsif id == "edit.line_below" is
+        if has_doc(st) is
+            edit::insert_line_below(cur(st))
+            st.reveal = true
+        end
+    elsif id == "edit.line_above" is
+        if has_doc(st) is
+            edit::insert_line_above(cur(st))
+            st.reveal = true
+        end
+    elsif id == "search.find" is open_find(st, false)
+    elsif id == "search.replace" is open_find(st, true)
+    elsif id == "search.next" is
+        if !st.find_on is open_find(st, false) else find_step(st, true) end
+    elsif id == "search.prev" is
+        if !st.find_on is open_find(st, false) else find_step(st, false) end
+    elsif id == "search.in_files" is
+        st.side_on = true
+        st.side_view = "search"
+        st.focus = "search"
+    elsif id == "go.line" is open_palette(st, "goto")
+    elsif id == "go.file" is
+        if st.files.len() == 0 && st.root != "" is refresh_project(st) end
+        open_palette(st, "files")
+    elsif id == "go.next_tab" is
+        if st.docs.len() > 0 is activate(st, (st.active + 1) % st.docs.len()) end
+    elsif id == "go.prev_tab" is
+        if st.docs.len() > 0 is activate(st, (st.active - 1 + st.docs.len()) % st.docs.len()) end
+    elsif id == "go.start" is
+        if has_doc(st) is
+            edit::move_doc_start(cur(st), false)
+            st.reveal = true
+        end
+    elsif id == "go.end" is
+        if has_doc(st) is
+            edit::move_doc_end(cur(st), false)
+            st.reveal = true
+        end
+    elsif id == "view.palette" is open_palette(st, "commands")
+    elsif id == "view.sidebar" is st.side_on = !st.side_on
+    elsif id == "view.panel" is st.panel_on = !st.panel_on
+    elsif id == "view.explorer" is
+        if st.side_on && st.side_view == "explorer" is st.side_on = false else
+            st.side_on = true
+            st.side_view = "explorer"
+        end
+    elsif id == "view.hlib" is
+        st.side_on = true
+        st.side_view = "hlib"
+    elsif id == "view.documents" is
+        st.side_on = true
+        st.side_view = "docs"
+    elsif id == "view.zoom_in" is zoom(st, 1.0)
+    elsif id == "view.zoom_out" is zoom(st, -1.0)
+    elsif id == "view.zoom_reset" is st.font = 13.0
+    elsif id == "view.line_numbers" is st.line_numbers = !st.line_numbers
+    elsif id == "view.theme" is open_palette(st, "theme")
+    elsif id == "view.indent_spaces" is
+        if has_doc(st) is cur(st).soft_tabs = true end
+    elsif id == "view.indent_tabs" is
+        if has_doc(st) is cur(st).soft_tabs = false end
+    elsif id == "view.indent_2" is
+        if has_doc(st) is cur(st).tab_w = 2 end
+    elsif id == "view.indent_4" is
+        if has_doc(st) is cur(st).tab_w = 4 end
+    elsif id == "view.indent_8" is
+        if has_doc(st) is cur(st).tab_w = 8 end
+    elsif id == "view.eol_lf" is
+        if has_doc(st) is cur(st).eol = "LF" end
+    elsif id == "view.eol_crlf" is
+        if has_doc(st) is cur(st).eol = "CRLF" end
+    elsif id == "tools.build" is
+        if has_bit_project(st) is
+            run_job(st, "Build", "bit build", st.root)
+        elsif has_doc(st) && cur(st).path != "" is
+            run_job(st, "Build", "h# compile '" + cur(st).path + "' -o '" + path::stem(cur(st).path) + "'", project_dir(st))
+        else
+            say(st, "Nothing to build")
+        end
+    elsif id == "tools.run" is
+        if has_bit_project(st) is
+            run_job(st, "Run", "bit run", st.root)
+        elsif has_doc(st) && cur(st).path != "" is
+            run_job(st, "Run", "h# run '" + cur(st).path + "'", project_dir(st))
+        else
+            say(st, "Nothing to run")
+        end
+    elsif id == "tools.check" is
+        if has_doc(st) && cur(st).path != "" is run_job(st, "Check", "h# check '" + cur(st).path + "'", project_dir(st)) end
+    elsif id == "tools.test" is
+        if has_doc(st) && cur(st).path != "" is run_job(st, "Test", "h# test '" + cur(st).path + "'", project_dir(st)) end
+    elsif id == "tools.stop" is stop_job(st)
+    elsif id == "tools.inspect" is open_palette(st, "open")
+    elsif id == "tools.refresh" is refresh_project(st)
+    elsif id == "tools.open_bithk" is
+        if st.root != "" is open_file(st, path::join(st.root, "Bit.hk")) end
+    elsif id == "help.about" is
+        say(st, "LegendaryEdit 0.1 — H# + Bit.hk + bit.io gui + hlib API")
+    elsif id == "help.keys" is
+        let mut t: string = "LegendaryEdit — keyboard shortcuts\n\n"
+        for c in commands() is
+            let p = str::split(c, "|")
+            if p.len() > 2 && p[2] != "" is t = t + p[2] + "\t" + p[1] + "\n" end
+        end
+        let d = doc::doc_from_text("Keyboard Shortcuts", t)
+        d.readonly = true
+        d.preview = true
+        st.docs.push(d)
+        activate(st, st.docs.len() - 1)
+    else
+        say(st, "Unknown command: " + id)
+    end
+end
+
+;; ── mysz w edytorze ────────────────────────────────────────
+pub fn click_at(st: St, row: int, col: int, shift: bool) is
+    if !has_doc(st) is return end
+    let d = cur(st)
+    st.focus = "editor"
+    st.menu = -1
+    if shift is
+        edit::set_caret(d, row, col, true)
+        st.dirty_ui = true
+        return
+    end
+    if st.now - st.click_ms < 450 && st.click_row == row is st.click_n += 1 else st.click_n = 1 end
+    st.click_ms = st.now
+    st.click_row = row
+    if st.click_n == 1 is
+        edit::set_caret(d, row, col, false)
+        st.drag = true
+    elsif st.click_n == 2 is
+        edit::select_word_at(d, row, col)
+        st.drag = false
+    else
+        d.arow = row
+        d.acol = 0
+        if row < d.lines.len() - 1 is
+            d.row = row + 1
+            d.col = 0
+        else
+            d.row = row
+            d.col = d.lines[row].len()
+        end
+        st.drag = false
+        st.click_n = 3
+    end
+    st.caret_on = true
+    st.dirty_ui = true
+end
+
+pub fn drag_to(st: St, row: int, col: int) is
+    if !st.drag || !has_doc(st) is return end
+    let d = cur(st)
+    if d.row != row || d.col != col is
+        edit::set_caret(d, row, col, true)
+        st.dirty_ui = true
+    end
+end
+
+pub fn drag_end(st: St) is
+    st.drag = false
+end
+
+;; ── klawiatura ─────────────────────────────────────────────
+fn input_clip(st: St, li: lineinput::LI, combo: string) -> bool is
+    if combo == "Ctrl+V" is
+        let first = utf::split_lines(st.clip)[0]
+        li.insert(first)
+        return true
+    end
+    if combo == "Ctrl+C" || combo == "Ctrl+X" is
+        if li.has_sel() is
+            st.clip = li.sel_text()
+            st.clip_dirty = true
+            if combo == "Ctrl+X" is li.delete_sel() end
+        end
+        return true
+    end
+    return false
+end
+
+fn editor_key(st: St, k: string, typed: string, ctrl: bool, shift: bool, alt: bool) is
+    if !has_doc(st) is return end
+    let d = cur(st)
+    st.reveal = true
+    if k == "ArrowLeft" is
+        if ctrl is edit::move_word_left(d, shift) else edit::move_left(d, shift) end
+    elsif k == "ArrowRight" is
+        if ctrl is edit::move_word_right(d, shift) else edit::move_right(d, shift) end
+    elsif k == "ArrowUp" is
+        if ctrl is edit::move_vert(d, -1, shift) else edit::move_vert(d, -1, shift) end
+    elsif k == "ArrowDown" is edit::move_vert(d, 1, shift)
+    elsif k == "PageUp" is edit::move_vert(d, 0 - st.page_rows, shift)
+    elsif k == "PageDown" is edit::move_vert(d, st.page_rows, shift)
+    elsif k == "Home" is
+        if ctrl is edit::move_doc_start(d, shift) else edit::move_home(d, shift) end
+    elsif k == "End" is
+        if ctrl is edit::move_doc_end(d, shift) else edit::move_end(d, shift) end
+    elsif k == "Backspace" is
+        if ctrl is edit::delete_word_left(d) else edit::backspace(d) end
+    elsif k == "Delete" is
+        if ctrl is edit::delete_word_right(d) else edit::delete_fwd(d) end
+    elsif k == "Enter" is edit::newline(d)
+    elsif k == "Tab" is edit::tab_key(d, shift)
+    elsif k == "Escape" is
+        d.clear_sel()
+        st.reveal = false
+    elsif typed != "" && utf::byte_at(typed, 0) >= 32 && (!ctrl || utf::byte_at(typed, 0) >= 128) && (!alt || utf::byte_at(typed, 0) >= 128) is
+        edit::type_text(d, typed)
+    elsif k == "Space" && !ctrl is
+        edit::type_text(d, " ")
+    else
+        st.reveal = false
+    end
+end
+
+pub fn on_key(st: St, key: string, typed: string, mods: int) is
+    let ctrl = (mods & 2) != 0
+    let shift = (mods & 1) != 0
+    let alt = (mods & 4) != 0
+    let k = norm_key(key, typed)
+    st.dirty_ui = true
+    st.caret_on = true
+    if k == "Shift" || k == "Control" || k == "Alt" || k == "Super" || k == "AltGr" || k == "CapsLock" is return end
+    if st.menu >= 0 && k == "Escape" is
+        st.menu = -1
+        return
+    end
+    if st.pal_on is
+        pal_key(st, k, typed, ctrl, shift)
+        return
+    end
+    let combo = make_combo(k, ctrl, shift, alt)
+    let f = st.focus
+    if f == "find" || f == "replace" || f == "search" is
+        let li = if f == "find" then st.q_find elsif f == "replace" then st.q_repl else st.q_search end
+        if input_clip(st, li, combo) is
+            if f == "find" is find_incremental(st) end
+            return
+        end
+    end
+    let cmd = shortcut_cmd(combo)
+    if cmd != "" is
+        run_command(st, cmd)
+        return
+    end
+    if f == "find" || f == "replace" is
+        let li = if f == "find" then st.q_find else st.q_repl end
+        if k == "Escape" is
+            close_find(st)
+            return
+        end
+        if k == "Enter" is
+            if f == "replace" is
+                do_replace_one(st)
+            elsif shift is find_step(st, false)
+            else find_step(st, true)
+            end
+            return
+        end
+        if k == "Tab" is
+            if st.find_repl is st.focus = if f == "find" then "replace" else "find" end else st.focus = "editor" end
+            return
+        end
+        if k == "ArrowDown" is
+            find_step(st, true)
+            return
+        end
+        if k == "ArrowUp" is
+            find_step(st, false)
+            return
+        end
+        let before = li.t
+        lineinput::li_key(li, k, typed, ctrl, shift)
+        if f == "find" && li.t != before is find_incremental(st) end
+        return
+    end
+    if f == "search" is
+        if k == "Escape" is
+            st.focus = "editor"
+            return
+        end
+        if k == "Enter" is
+            run_search(st)
+            return
+        end
+        lineinput::li_key(st.q_search, k, typed, ctrl, shift)
+        return
+    end
+    if k == "Escape" && st.find_on is
+        close_find(st)
+        return
+    end
+    editor_key(st, k, typed, ctrl, shift, alt)
+end
+
+;; ── komunikaty z interfejsu ────────────────────────────────
+;; Menu kontekstowe (prawy przycisk): kind = "editor" | "tab" | "explorer"
+pub fn open_context(st: St, kind: string, x: f64, y: f64) is
+    st.menu = -1
+    st.ctx_x = x
+    st.ctx_y = y
+    if kind == "editor" is
+        st.ctx_items = ["edit.cut", "edit.copy", "edit.paste", "-", "edit.select_all", "-", "edit.comment", "edit.duplicate", "edit.delete_line", "-", "search.find", "go.line", "-", "file.save"]
+    elsif kind == "tab" is
+        st.ctx_items = ["file.save", "file.close", "file.close_others", "-", "file.reload"]
+    else
+        st.ctx_items = ["file.new", "tools.refresh", "view.palette"]
+    end
+    st.ctx_on = true
+    st.dirty_ui = true
+end
+
+pub fn on_msg(st: St, id: string) is
+    st.dirty_ui = true
+    if id == "ctx:dismiss" is
+        st.ctx_on = false
+        return
+    end
+    if id.starts_with("tab:") is
+        activate(st, conv::str_to_int(id[4..id.len()]))
+    elsif id.starts_with("tabx:") is
+        close_doc(st, conv::str_to_int(id[5..id.len()]))
+    elsif id.starts_with("exd:") is
+        let rel = id[4..id.len()]
+        st.sel_dir = rel
+        toggle_dir(st, rel)
+    elsif id.starts_with("exf:") is
+        open_at(st, id[4..id.len()], 1)
+    elsif id.starts_with("menu:open:") is
+        let i = conv::str_to_int(id[10..id.len()])
+        if st.menu == i is st.menu = -1 else st.menu = i end
+    elsif id == "menu:dismiss" is
+        st.menu = -1
+    elsif id.starts_with("cmd:") is
+        run_command(st, id[4..id.len()])
+    elsif id.starts_with("pal:pick:") is
+        st.pal_sel = conv::str_to_int(id[9..id.len()])
+        pal_accept(st)
+    elsif id == "pal:dismiss" is
+        close_palette(st)
+    elsif id.starts_with("side:") is
+        let v = id[5..id.len()]
+        if st.side_on && st.side_view == v is st.side_on = false else
+            st.side_on = true
+            st.side_view = v
+        end
+    elsif id.starts_with("res:") is
+        let i = conv::str_to_int(id[4..id.len()])
+        if i >= 0 && i < st.results.len() is
+            let p = str::split(st.results[i], ":")
+            if p.len() >= 2 is open_at(st, p[0], conv::str_to_int(p[1])) end
+        end
+    elsif id.starts_with("doc:") is
+        activate(st, conv::str_to_int(id[4..id.len()]))
+    elsif id.starts_with("hlib:") is
+        open_file(st, path::join(st.root, id[5..id.len()]))
+    elsif id == "find:case" is
+        st.find_cs = !st.find_cs
+    elsif id == "find:word" is
+        st.find_ww = !st.find_ww
+    elsif id == "find:next" is find_step(st, true)
+    elsif id == "find:prev" is find_step(st, false)
+    elsif id == "find:close" is close_find(st)
+    elsif id == "find:toggle_repl" is st.find_repl = !st.find_repl
+    elsif id == "find:replace" is do_replace_one(st)
+    elsif id == "find:replace_all" is do_replace_all(st)
+    elsif id == "focus:find" is st.focus = "find"
+    elsif id == "focus:replace" is st.focus = "replace"
+    elsif id == "focus:search" is st.focus = "search"
+    elsif id == "search:run" is run_search(st)
+    elsif id.starts_with("panel:") is
+        let v = id[6..id.len()]
+        if v == "close" is st.panel_on = false else st.panel_tab = v end
+    elsif id == "stat:goto" is open_palette(st, "goto")
+    elsif id == "stat:theme" is open_palette(st, "theme")
+    elsif id == "stat:cmd" is open_palette(st, "commands")
+    elsif id == "welcome:open_folder" is open_palette(st, "folder")
+    elsif id == "welcome:new" is new_file(st)
+    elsif id == "welcome:palette" is open_palette(st, "commands")
+    end
+end
+
+;; ── sesja (~/.config/legendaryedit/session.conf) ───────────
+fn conf_path() -> string is
+    return path::join(env::home(), ".config/legendaryedit/session.conf")
+end
+
+pub fn save_session(st: St) is
+    let dir = path::join(env::home(), ".config/legendaryedit")
+    process::shell("mkdir -p '" + dir + "'")
+    let mut s: string = ""
+    s = s + "theme=" + st.th.name + "\n"
+    s = s + "font=" + to_string(st.font) + "\n"
+    s = s + "root=" + st.root + "\n"
+    s = s + "side=" + (if st.side_on then "1" else "0" end) + "\n"
+    s = s + "side_view=" + st.side_view + "\n"
+    s = s + "line_numbers=" + (if st.line_numbers then "1" else "0" end) + "\n"
+    for d in st.docs is
+        if d.path != "" is s = s + "file=" + d.path + "\n" end
+    end
+    s = s + "active=" + to_string(st.active) + "\n"
+    fs::write(conf_path(), s)
+end
+
+pub fn load_session(st: St) -> bool is
+    let p = conf_path()
+    if !fs::exists(p) is return false end
+    let mut active: int = 0
+    let mut files: [string] = []
+    for l in fs::read_lines(p) is
+        let eq = l.index_of("=")
+        if eq < 0 is continue end
+        let key = l[0..eq]
+        let val = l[eq + 1..l.len()]
+        if key == "theme" is st.th = skin::by_name(val)
+        elsif key == "font" is
+            let f = conv::str_to_float(val)
+            if f >= 9.0 && f <= 32.0 is st.font = f end
+        elsif key == "root" is
+            if val != "" && fs::is_dir(val) is open_folder(st, val) end
+        elsif key == "side" is st.side_on = val == "1"
+        elsif key == "side_view" is st.side_view = val
+        elsif key == "line_numbers" is st.line_numbers = val == "1"
+        elsif key == "file" is files.push(val)
+        elsif key == "active" is active = conv::str_to_int(val)
+        end
+    end
+    for f in files is
+        if fs::exists(f) is open_file(st, f) end
+    end
+    if active >= 0 && active < st.docs.len() is st.active = active end
+    st.status = ""
+    return true
+end
+
+;; kopie awaryjne niezapisanych dokumentów przy wyjściu
+pub fn backup_dirty(st: St) -> int is
+    let dir = path::join(env::home(), ".config/legendaryedit/recovery")
+    let mut n: int = 0
+    let mut i: int = 0
+    while i < st.docs.len() is
+        let d = st.docs[i]
+        if d.is_dirty() && !d.readonly is
+            if n == 0 is process::shell("mkdir -p '" + dir + "'") end
+            fs::write(path::join(dir, to_string(i) + "-" + d.name), d.text())
+            n += 1
+        end
+        i += 1
+    end
+    return n
+end
