@@ -1,0 +1,250 @@
+use "std -> conv" from "conv"
+use "std -> strings" from "str"
+
+;; Bajt na pozycji i (0..255)
+pub fn byte_at(s: string, i: int) -> int is
+    return conv::char_to_int(s[i..i + 1])
+end
+
+;; Czy bajt jest bajtem kontynuacji UTF-8 (10xxxxxx)
+pub fn is_cont(b: int) -> bool is
+    return b >= 128 && b < 192
+end
+
+;; Początek następnego znaku po pozycji i (i < len)
+pub fn next_boundary(s: string, i: int) -> int is
+    let n = s.len()
+    if i >= n is return n end
+    let mut k: int = i + 1
+    while k < n && is_cont(byte_at(s, k)) is
+        k += 1
+    end
+    return k
+end
+
+;; Początek poprzedniego znaku przed pozycją i (i > 0)
+pub fn prev_boundary(s: string, i: int) -> int is
+    if i <= 0 is return 0 end
+    let mut k: int = i - 1
+    while k > 0 && is_cont(byte_at(s, k)) is
+        k -= 1
+    end
+    return k
+end
+
+;; Liczba znaków (code pointów) w s
+pub fn char_count(s: string) -> int is
+    let mut n: int = 0
+    let mut i: int = 0
+    let len = s.len()
+    while i < len is
+        if !is_cont(byte_at(s, i)) is n += 1 end
+        i += 1
+    end
+    return n
+end
+
+;; Offset bajtowy odpowiadający n-temu znakowi (n znaków od początku)
+pub fn byte_of_char(s: string, n: int) -> int is
+    let len = s.len()
+    let mut i: int = 0
+    let mut c: int = 0
+    while i < len && c < n is
+        i = next_boundary(s, i)
+        c += 1
+    end
+    return i
+end
+
+;; Ile znaków mieści się w s[0..b]
+pub fn chars_before(s: string, b: int) -> int is
+    return char_count(s[0..b])
+end
+
+pub fn is_space_b(b: int) -> bool is
+    return b == 32 || b == 9
+end
+
+pub fn is_digit_b(b: int) -> bool is
+    return b >= 48 && b <= 57
+end
+
+;; litera/cyfra/_ albo bajt wielobajtowy (litery nie-ASCII traktujemy jako część słowa)
+pub fn is_word_b(b: int) -> bool is
+    if b >= 48 && b <= 57 is return true end
+    if b >= 65 && b <= 90 is return true end
+    if b >= 97 && b <= 122 is return true end
+    if b == 95 || b >= 128 is return true end
+    return false
+end
+
+pub fn is_ident_start_b(b: int) -> bool is
+    if b >= 65 && b <= 90 is return true end
+    if b >= 97 && b <= 122 is return true end
+    if b == 95 || b >= 128 is return true end
+    return false
+end
+
+;; Długość wcięcia (liczba bajtów spacji/tabów na początku linii)
+pub fn indent_len(s: string) -> int is
+    let mut i: int = 0
+    let n = s.len()
+    while i < n && is_space_b(byte_at(s, i)) is
+        i += 1
+    end
+    return i
+end
+
+;; Czy linia składa się wyłącznie z białych znaków
+pub fn is_blank_line(s: string) -> bool is
+    return indent_len(s) == s.len()
+end
+
+;; Pozycja końca słowa w prawo od col
+pub fn word_right(s: string, col: int) -> int is
+    let n = s.len()
+    let mut i: int = col
+    if i >= n is return n end
+    if is_word_b(byte_at(s, i)) is
+        while i < n && is_word_b(byte_at(s, i)) is i += 1 end
+    else
+        while i < n && !is_word_b(byte_at(s, i)) && !is_space_b(byte_at(s, i)) is i += 1 end
+    end
+    while i < n && is_space_b(byte_at(s, i)) is i += 1 end
+    return i
+end
+
+;; Pozycja początku słowa w lewo od col
+pub fn word_left(s: string, col: int) -> int is
+    let mut i: int = col
+    while i > 0 && is_space_b(byte_at(s, i - 1)) is i -= 1 end
+    if i == 0 is return 0 end
+    if is_word_b(byte_at(s, i - 1)) is
+        while i > 0 && is_word_b(byte_at(s, i - 1)) is i -= 1 end
+    else
+        while i > 0 && !is_word_b(byte_at(s, i - 1)) && !is_space_b(byte_at(s, i - 1)) is i -= 1 end
+    end
+    return i
+end
+
+;; Zakres słowa wokół col: zwraca [start, end]
+pub fn word_range(s: string, col: int) -> [int] is
+    let n = s.len()
+    let mut a: int = col
+    let mut b: int = col
+    if a > n is a = n end
+    if b > n is b = n end
+    while a > 0 && is_word_b(byte_at(s, a - 1)) is a -= 1 end
+    while b < n && is_word_b(byte_at(s, b)) is b += 1 end
+    return [a, b]
+end
+
+;; Rozwija tabulatory do spacji (do wyświetlania)
+pub fn expand_tabs(s: string, tw: int) -> string is
+    if !s.contains("\t") is return s end
+    let mut out: string = ""
+    let mut col: int = 0
+    let mut i: int = 0
+    let n = s.len()
+    while i < n is
+        let nb = next_boundary(s, i)
+        let ch = s[i..nb]
+        if ch == "\t" is
+            let k = tw - (col % tw)
+            out = out + str::repeat(" ", k)
+            col += k
+        else
+            out = out + ch
+            col += 1
+        end
+        i = nb
+    end
+    return out
+end
+
+;; Kolumna wizualna dla offsetu bajtowego b (tab = do wielokrotności tw)
+pub fn visual_col(s: string, b: int, tw: int) -> int is
+    let mut col: int = 0
+    let mut i: int = 0
+    while i < b && i < s.len() is
+        let nb = next_boundary(s, i)
+        if s[i..nb] == "\t" is
+            col += tw - (col % tw)
+        else
+            col += 1
+        end
+        i = nb
+    end
+    return col
+end
+
+pub fn arr_insert(a: [string], i: int, v: string) -> [string] is
+    let mut out: [string] = []
+    let mut k: int = 0
+    while k < a.len() is
+        if k == i is out.push(v) end
+        out.push(a[k])
+        k += 1
+    end
+    if i >= a.len() is out.push(v) end
+    return out
+end
+
+pub fn arr_copy(a: [string]) -> [string] is
+    let mut out: [string] = []
+    for x in a is out.push(x) end
+    return out
+end
+
+;; Wycina zakres tablicy [from, to)
+pub fn arr_slice(a: [string], from: int, to: int) -> [string] is
+    let mut out: [string] = []
+    let mut k: int = from
+    while k < to && k < a.len() is
+        out.push(a[k])
+        k += 1
+    end
+    return out
+end
+
+pub fn lower(s: string) -> string is
+    return str::to_lower(s)
+end
+
+;; Dzieli tekst na linie (obsługa \r\n i \n); zawsze zwraca >= 1 linię.
+;; Jedno przejście liniowe — str::split w H# jest kwadratowe (400 KB = 38 s).
+pub fn split_lines(t: string) -> [string] is
+    let mut out: [string] = []
+    let n = t.len()
+    let mut start: int = 0
+    let mut i: int = 0
+    while i < n is
+        if t[i..i + 1] == "\n" is
+            let mut e: int = i
+            if e > start && t[e - 1..e] == "\r" is e -= 1 end
+            out.push(t[start..e])
+            start = i + 1
+        end
+        i += 1
+    end
+    let mut e2: int = n
+    if e2 > start && t[e2 - 1..e2] == "\r" is e2 -= 1 end
+    out.push(t[start..e2])
+    return out
+end
+
+;; Offset bajtowy w linii dla kolumny wizualnej vcol (najbliższy <= vcol)
+pub fn col_for_visual(s: string, vcol: int, tw: int) -> int is
+    let mut col: int = 0
+    let mut i: int = 0
+    let n = s.len()
+    while i < n is
+        let nb = next_boundary(s, i)
+        let mut w: int = 1
+        if s[i..nb] == "\t" is w = tw - (col % tw) end
+        if col + w > vcol is return i end
+        col += w
+        i = nb
+    end
+    return n
+end
