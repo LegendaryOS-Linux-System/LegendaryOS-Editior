@@ -1,0 +1,591 @@
+mod utf
+mod doc
+use "std -> strings" from "str"
+
+fn clamp_i(v: int, lo: int, hi: int) -> int is
+    if v < lo is return lo end
+    if v > hi is return hi end
+    return v
+end
+
+pub fn indent_unit(d: doc::Doc) -> string is
+    if d.soft_tabs is return str::repeat(" ", d.tab_w) end
+    return "\t"
+end
+
+pub fn char_before(d: doc::Doc) -> string is
+    if d.col == 0 is return "" end
+    let l = d.lines[d.row]
+    return l[utf::prev_boundary(l, d.col)..d.col]
+end
+
+pub fn char_after(d: doc::Doc) -> string is
+    let l = d.lines[d.row]
+    if d.col >= l.len() is return "" end
+    return l[d.col..utf::next_boundary(l, d.col)]
+end
+
+;; ── nawigacja ──────────────────────────────────────────────
+pub fn set_caret(d: doc::Doc, r: int, c: int, ext: bool) is
+    let rr = clamp_i(r, 0, d.lines.len() - 1)
+    let cc = clamp_i(c, 0, d.lines[rr].len())
+    d.row = rr
+    d.col = cc
+    if !ext is
+        d.arow = rr
+        d.acol = cc
+    end
+    d.want = utf::visual_col(d.lines[rr], cc, d.tab_w)
+    d.break_group()
+end
+
+pub fn move_left(d: doc::Doc, ext: bool) is
+    if d.has_sel() && !ext is
+        let s = d.sel_range()
+        set_caret(d, s[0], s[1], false)
+        return
+    end
+    if d.col > 0 is
+        set_caret(d, d.row, utf::prev_boundary(d.lines[d.row], d.col), ext)
+    elsif d.row > 0 is
+        set_caret(d, d.row - 1, d.lines[d.row - 1].len(), ext)
+    end
+end
+
+pub fn move_right(d: doc::Doc, ext: bool) is
+    if d.has_sel() && !ext is
+        let s = d.sel_range()
+        set_caret(d, s[2], s[3], false)
+        return
+    end
+    let l = d.lines[d.row]
+    if d.col < l.len() is
+        set_caret(d, d.row, utf::next_boundary(l, d.col), ext)
+    elsif d.row < d.lines.len() - 1 is
+        set_caret(d, d.row + 1, 0, ext)
+    end
+end
+
+pub fn move_vert(d: doc::Doc, delta: int, ext: bool) is
+    let target = d.row + delta
+    let want = d.want
+    if target < 0 is
+        set_caret(d, 0, 0, ext)
+        return
+    end
+    if target > d.lines.len() - 1 is
+        set_caret(d, d.lines.len() - 1, d.lines[d.lines.len() - 1].len(), ext)
+        return
+    end
+    let c = utf::col_for_visual(d.lines[target], want, d.tab_w)
+    set_caret(d, target, c, ext)
+    d.want = want
+end
+
+pub fn move_home(d: doc::Doc, ext: bool) is
+    let fnb = utf::indent_len(d.lines[d.row])
+    if d.col != fnb is
+        set_caret(d, d.row, fnb, ext)
+    else
+        set_caret(d, d.row, 0, ext)
+    end
+end
+
+pub fn move_end(d: doc::Doc, ext: bool) is
+    set_caret(d, d.row, d.lines[d.row].len(), ext)
+end
+
+pub fn move_word_left(d: doc::Doc, ext: bool) is
+    if d.col == 0 is
+        move_left(d, ext)
+        return
+    end
+    set_caret(d, d.row, utf::word_left(d.lines[d.row], d.col), ext)
+end
+
+pub fn move_word_right(d: doc::Doc, ext: bool) is
+    if d.col >= d.lines[d.row].len() is
+        move_right(d, ext)
+        return
+    end
+    set_caret(d, d.row, utf::word_right(d.lines[d.row], d.col), ext)
+end
+
+pub fn move_doc_start(d: doc::Doc, ext: bool) is
+    set_caret(d, 0, 0, ext)
+end
+
+pub fn move_doc_end(d: doc::Doc, ext: bool) is
+    set_caret(d, d.lines.len() - 1, d.lines[d.lines.len() - 1].len(), ext)
+end
+
+pub fn select_all(d: doc::Doc) is
+    d.arow = 0
+    d.acol = 0
+    d.row = d.lines.len() - 1
+    d.col = d.lines[d.row].len()
+    d.break_group()
+end
+
+pub fn select_line(d: doc::Doc) is
+    d.arow = d.row
+    d.acol = 0
+    if d.row < d.lines.len() - 1 is
+        d.row = d.row + 1
+        d.col = 0
+    else
+        d.col = d.lines[d.row].len()
+    end
+    d.break_group()
+end
+
+pub fn select_word_at(d: doc::Doc, r: int, c: int) is
+    let rr = clamp_i(r, 0, d.lines.len() - 1)
+    let w = utf::word_range(d.lines[rr], c)
+    d.row = rr
+    d.arow = rr
+    d.acol = w[0]
+    d.col = w[1]
+    d.break_group()
+end
+
+;; ── usuwanie ───────────────────────────────────────────────
+fn pair_closer(ch: string) -> string is
+    if ch == "(" is return ")" end
+    if ch == "[" is return "]" end
+    if ch == "{" is return "}" end
+    if ch == "\"" is return "\"" end
+    if ch == "'" is return "'" end
+    if ch == "`" is return "`" end
+    return ""
+end
+
+pub fn delete_selection(d: doc::Doc) -> bool is
+    if !d.has_sel() is return false end
+    let s = d.sel_range()
+    d.edit(s[0], s[1], s[2], s[3], "", "")
+    return true
+end
+
+pub fn backspace(d: doc::Doc) is
+    if delete_selection(d) is return end
+    if d.col == 0 && d.row == 0 is return end
+    if d.col == 0 is
+        let pl = d.lines[d.row - 1].len()
+        d.edit(d.row - 1, pl, d.row, 0, "", "bksp")
+        return
+    end
+    let l = d.lines[d.row]
+    ;; para () [] {} "" — usuń oba znaki
+    let b = char_before(d)
+    if d.autoclose && pair_closer(b) != "" && pair_closer(b) == char_after(d) is
+        d.edit(d.row, d.col - b.len(), d.row, d.col + b.len(), "", "")
+        return
+    end
+    ;; w obszarze wcięcia: cofnij do poprzedniej stopki tabulacji
+    if d.soft_tabs && utf::is_blank_line(l[0..d.col]) is
+        let back = ((d.col - 1) % d.tab_w) + 1
+        d.edit(d.row, d.col - back, d.row, d.col, "", "bksp")
+        return
+    end
+    d.edit(d.row, utf::prev_boundary(l, d.col), d.row, d.col, "", "bksp")
+end
+
+pub fn delete_fwd(d: doc::Doc) is
+    if delete_selection(d) is return end
+    let l = d.lines[d.row]
+    if d.col >= l.len() is
+        if d.row < d.lines.len() - 1 is
+            d.edit(d.row, d.col, d.row + 1, 0, "", "del")
+        end
+        return
+    end
+    d.edit(d.row, d.col, d.row, utf::next_boundary(l, d.col), "", "del")
+end
+
+pub fn delete_word_left(d: doc::Doc) is
+    if delete_selection(d) is return end
+    if d.col == 0 is
+        backspace(d)
+        return
+    end
+    d.edit(d.row, utf::word_left(d.lines[d.row], d.col), d.row, d.col, "", "")
+end
+
+pub fn delete_word_right(d: doc::Doc) is
+    if delete_selection(d) is return end
+    if d.col >= d.lines[d.row].len() is
+        delete_fwd(d)
+        return
+    end
+    d.edit(d.row, d.col, d.row, utf::word_right(d.lines[d.row], d.col), "", "")
+end
+
+;; ── wpisywanie ─────────────────────────────────────────────
+fn is_closer(ch: string) -> bool is
+    return ch == ")" || ch == "]" || ch == "}"
+end
+
+fn is_quote(ch: string) -> bool is
+    return ch == "\"" || ch == "'" || ch == "`"
+end
+
+;; czy ostatnie litery na linii (po wcięciu) to `w` i caret stoi tuż za nimi
+fn line_prefix_is(d: doc::Doc, w: string) -> bool is
+    let l = d.lines[d.row][0..d.col]
+    return str::trim(l) == w && utf::indent_len(l) + w.len() == d.col
+end
+
+fn outdent_current_line(d: doc::Doc) is
+    let l = d.lines[d.row]
+    let il = utf::indent_len(l)
+    if il == 0 is return end
+    let mut cut: int = d.tab_w
+    if cut > il is cut = il end
+    if l[0..1] == "\t" is cut = 1 end
+    let r = d.row
+    let c = d.col
+    d.edit(r, 0, r, cut, "", "type")
+    d.row = r
+    d.col = c - cut
+    d.arow = r
+    d.acol = d.col
+end
+
+pub fn type_text(d: doc::Doc, s: string) is
+    if d.readonly || s == "" is return end
+    let single = s.len() == 1 || utf::char_count(s) == 1
+    if single && d.autoclose is
+        let closer = pair_closer(s)
+        if d.has_sel() && closer != "" is
+            let sr = d.sel_range()
+            let inner = d.selected_text()
+            d.edit(sr[0], sr[1], sr[2], sr[3], s + inner + closer, "")
+            return
+        end
+        let nxt = char_after(d)
+        if (is_closer(s) || is_quote(s)) && nxt == s && !d.has_sel() is
+            set_caret(d, d.row, d.col + s.len(), false)
+            return
+        end
+        if closer != "" && !d.has_sel() is
+            let b = char_before(d)
+            let mut ok: bool = true
+            if is_quote(s) is
+                if b != "" && utf::is_word_b(utf::byte_at(b, 0)) is ok = false end
+                if nxt != "" && utf::is_word_b(utf::byte_at(nxt, 0)) is ok = false end
+            else
+                if nxt != "" && utf::is_word_b(utf::byte_at(nxt, 0)) is ok = false end
+            end
+            if ok is
+                d.edit(d.row, d.col, d.row, d.col, s + closer, "type")
+                d.col = d.col - closer.len()
+                d.acol = d.col
+                return
+            end
+        end
+    end
+    if delete_selection(d) is
+        d.break_group()
+    end
+    d.edit(d.row, d.col, d.row, d.col, s, "type")
+    ;; samoczynne cofnięcie wcięcia dla zamykających
+    if single is
+        if is_closer(s) && utf::is_blank_line(d.lines[d.row][0..d.col - 1]) is
+            outdent_current_line(d)
+        elsif s == "d" && (d.lang == "h#" || d.lang == "lua" || d.lang == "ruby") && line_prefix_is(d, "end") is
+            outdent_current_line(d)
+        end
+    end
+end
+
+fn opens_block(lang: string, t: string) -> bool is
+    let tr = str::trim_end(t)
+    if tr == "" is return false end
+    let last = tr[tr.len() - 1..tr.len()]
+    if last == "{" || last == "(" || last == "[" is return true end
+    if lang == "python" || lang == "yaml" is
+        if last == ":" is return true end
+    end
+    if lang == "h#" || lang == "lua" || lang == "ruby" || lang == "shell" is
+        if tr.ends_with(" is") || tr.ends_with(" do") || tr.ends_with(" then") is return true end
+        if tr == "is" || tr == "do" || tr == "then" is return true end
+    end
+    return false
+end
+
+pub fn newline(d: doc::Doc) is
+    if d.readonly is return end
+    delete_selection(d)
+    let l = d.lines[d.row]
+    let before = l[0..d.col]
+    let il = utf::indent_len(l)
+    let mut ind: string = l[0..il]
+    if il > d.col is ind = l[0..d.col] end
+    ;; markdown: kontynuacja listy
+    if d.lang == "markdown" is
+        let tl = str::trim_start(before)
+        if tl.starts_with("- ") || tl.starts_with("* ") is
+            if str::trim(tl) == "-" || str::trim(tl) == "*" is
+                d.edit(d.row, 0, d.row, d.col, "", "")
+                d.edit(d.row, 0, d.row, 0, "\n", "")
+                return
+            end
+            d.edit(d.row, d.col, d.row, d.col, "\n" + ind + tl[0..2], "")
+            return
+        end
+    end
+    let unit = indent_unit(d)
+    let b = char_before(d)
+    let a = char_after(d)
+    if pair_closer(b) != "" && pair_closer(b) == a && !is_quote(b) is
+        d.edit(d.row, d.col, d.row, d.col, "\n" + ind + unit + "\n" + ind, "")
+        d.row = d.row - 1
+        d.col = (ind + unit).len()
+        d.arow = d.row
+        d.acol = d.col
+        d.want = utf::visual_col(d.lines[d.row], d.col, d.tab_w)
+        return
+    end
+    if opens_block(d.lang, before) is ind = ind + unit end
+    d.edit(d.row, d.col, d.row, d.col, "\n" + ind, "")
+end
+
+pub fn insert_line_below(d: doc::Doc) is
+    let l = d.lines[d.row]
+    let mut ind: string = l[0..utf::indent_len(l)]
+    if opens_block(d.lang, l) is ind = ind + indent_unit(d) end
+    set_caret(d, d.row, l.len(), false)
+    d.edit(d.row, l.len(), d.row, l.len(), "\n" + ind, "")
+end
+
+pub fn insert_line_above(d: doc::Doc) is
+    let l = d.lines[d.row]
+    let ind = l[0..utf::indent_len(l)]
+    d.edit(d.row, 0, d.row, 0, ind + "\n", "")
+    d.row = d.row - 1
+    d.col = ind.len()
+    d.arow = d.row
+    d.acol = d.col
+end
+
+;; ── operacje na blokach linii ──────────────────────────────
+fn block_rows(d: doc::Doc) -> [int] is
+    let s = d.sel_range()
+    let mut r2: int = s[2]
+    if d.has_sel() && s[3] == 0 && r2 > s[0] is r2 -= 1 end
+    return [s[0], r2]
+end
+
+fn replace_lines(d: doc::Doc, r1: int, r2: int, nl: [string]) is
+    let had_sel = d.has_sel()
+    let cr = d.row
+    let cc = d.col
+    d.edit(r1, 0, r2, d.lines[r2].len(), str::join(nl, "\n"), "")
+    if had_sel is
+        d.arow = r1
+        d.acol = 0
+        d.row = r2
+        d.col = d.lines[r2].len()
+    else
+        d.row = cr
+        d.arow = cr
+        d.col = clamp_i(cc, 0, d.lines[cr].len())
+        d.acol = d.col
+    end
+end
+
+pub fn indent_lines(d: doc::Doc) is
+    let rr = block_rows(d)
+    let unit = indent_unit(d)
+    let mut nl: [string] = []
+    let mut r: int = rr[0]
+    while r <= rr[1] is
+        if d.lines[r] == "" is nl.push("") else nl.push(unit + d.lines[r]) end
+        r += 1
+    end
+    let c0 = d.col
+    let had = d.has_sel()
+    replace_lines(d, rr[0], rr[1], nl)
+    if !had is
+        d.col = c0 + unit.len()
+        d.acol = d.col
+    end
+end
+
+pub fn outdent_lines(d: doc::Doc) is
+    let rr = block_rows(d)
+    let mut nl: [string] = []
+    let mut r: int = rr[0]
+    let mut cut_cur: int = 0
+    while r <= rr[1] is
+        let l = d.lines[r]
+        let il = utf::indent_len(l)
+        let mut cut: int = d.tab_w
+        if cut > il is cut = il end
+        if il > 0 && l[0..1] == "\t" is cut = 1 end
+        nl.push(l[cut..l.len()])
+        if r == d.row is cut_cur = cut end
+        r += 1
+    end
+    let c0 = d.col
+    let had = d.has_sel()
+    replace_lines(d, rr[0], rr[1], nl)
+    if !had is
+        let mut c: int = c0 - cut_cur
+        if c < 0 is c = 0 end
+        d.col = c
+        d.acol = c
+    end
+end
+
+;; Tab / Shift+Tab
+pub fn tab_key(d: doc::Doc, shift: bool) is
+    let multi = d.has_sel() && d.row != d.arow
+    if multi is
+        if shift is outdent_lines(d) else indent_lines(d) end
+        return
+    end
+    if shift is
+        outdent_lines(d)
+        return
+    end
+    delete_selection(d)
+    if d.soft_tabs is
+        let vc = utf::visual_col(d.lines[d.row], d.col, d.tab_w)
+        let k = d.tab_w - (vc % d.tab_w)
+        d.edit(d.row, d.col, d.row, d.col, str::repeat(" ", k), "type")
+    else
+        d.edit(d.row, d.col, d.row, d.col, "\t", "type")
+    end
+end
+
+pub fn toggle_comment(d: doc::Doc) is
+    if d.comment == "" is return end
+    let pre = d.comment
+    let rr = block_rows(d)
+    let mut all: bool = true
+    let mut has_text: bool = false
+    let mut minind: int = 100000
+    let mut r: int = rr[0]
+    while r <= rr[1] is
+        let l = d.lines[r]
+        if !utf::is_blank_line(l) is
+            has_text = true
+            let il = utf::indent_len(l)
+            if il < minind is minind = il end
+            if !l[il..l.len()].starts_with(pre) is all = false end
+        end
+        r += 1
+    end
+    if !has_text is return end
+    let mut nl: [string] = []
+    r = rr[0]
+    while r <= rr[1] is
+        let l = d.lines[r]
+        if utf::is_blank_line(l) is
+            nl.push(l)
+        elsif all is
+            let il = utf::indent_len(l)
+            let mut rest = l[il + pre.len()..l.len()]
+            if rest.starts_with(" ") is rest = rest[1..rest.len()] end
+            nl.push(l[0..il] + rest)
+        else
+            nl.push(l[0..minind] + pre + " " + l[minind..l.len()])
+        end
+        r += 1
+    end
+    let c0 = d.col
+    let had = d.has_sel()
+    let delta = nl[d.row - rr[0]].len() - d.lines[d.row].len()
+    replace_lines(d, rr[0], rr[1], nl)
+    if !had is
+        d.col = clamp_i(c0 + delta, 0, d.lines[d.row].len())
+        d.acol = d.col
+    end
+end
+
+pub fn delete_line(d: doc::Doc) is
+    let rr = block_rows(d)
+    if rr[1] < d.lines.len() - 1 is
+        d.edit(rr[0], 0, rr[1] + 1, 0, "", "")
+    elsif rr[0] > 0 is
+        d.edit(rr[0] - 1, d.lines[rr[0] - 1].len(), rr[1], d.lines[rr[1]].len(), "", "")
+    else
+        d.edit(0, 0, rr[1], d.lines[rr[1]].len(), "", "")
+    end
+    set_caret(d, d.row, utf::col_for_visual(d.lines[d.row], d.want, d.tab_w), false)
+end
+
+pub fn duplicate_line(d: doc::Doc) is
+    let rr = block_rows(d)
+    let blk = d.text_range(rr[0], 0, rr[1], d.lines[rr[1]].len())
+    let n = rr[1] - rr[0] + 1
+    let c0 = d.col
+    let r0 = d.row
+    d.edit(rr[1], d.lines[rr[1]].len(), rr[1], d.lines[rr[1]].len(), "\n" + blk, "")
+    d.row = r0 + n
+    d.arow = d.row
+    d.col = c0
+    d.acol = c0
+end
+
+pub fn move_lines(d: doc::Doc, dir: int) is
+    let rr = block_rows(d)
+    if dir < 0 && rr[0] == 0 is return end
+    if dir > 0 && rr[1] >= d.lines.len() - 1 is return end
+    let cr = d.row
+    let cc = d.col
+    let ar = d.arow
+    let ac = d.acol
+    let mut a: int = rr[0]
+    let mut b: int = rr[1]
+    if dir < 0 is a = rr[0] - 1 end
+    let mut r: int = rr[0]
+    let mut blk: [string] = []
+    while r <= rr[1] is
+        blk.push(d.lines[r])
+        r += 1
+    end
+    let mut out: [string] = []
+    if dir < 0 is
+        for x in blk is out.push(x) end
+        out.push(d.lines[rr[0] - 1])
+    else
+        out.push(d.lines[rr[1] + 1])
+        for x in blk is out.push(x) end
+        b = rr[1] + 1
+    end
+    d.edit(a, 0, b, d.lines[b].len(), str::join(out, "\n"), "")
+    d.row = cr + dir
+    d.col = cc
+    d.arow = ar + dir
+    d.acol = ac
+end
+
+;; ── schowek ────────────────────────────────────────────────
+pub fn copy_text(d: doc::Doc) -> string is
+    if d.has_sel() is return d.selected_text() end
+    ;; bez zaznaczenia: cała linia (jak VS Code)
+    return d.lines[d.row] + "\n"
+end
+
+pub fn cut_text(d: doc::Doc) -> string is
+    if d.has_sel() is
+        let t = d.selected_text()
+        delete_selection(d)
+        return t
+    end
+    let t = d.lines[d.row] + "\n"
+    delete_line(d)
+    return t
+end
+
+pub fn paste_text(d: doc::Doc, t: string) is
+    if t == "" is return end
+    delete_selection(d)
+    d.break_group()
+    ;; wklejona cała linia (kończy się \n) bez zaznaczenia: wstaw przed bieżącą linią
+    let norm = str::replace_all(t, "\r\n", "\n")
+    d.edit(d.row, d.col, d.row, d.col, norm, "")
+end
